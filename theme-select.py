@@ -96,7 +96,7 @@ import termios
 import struct
 from pathlib import Path
 
-VERSION = "0.3.0"
+VERSION = "0.6.3"
 
 THEME_SEARCH_PATHS = [
     Path.home() / '.task' / 'themes',
@@ -105,6 +105,15 @@ THEME_SEARCH_PATHS = [
 ]
 
 THEMES_RC = Path.home() / '.task' / 'config' / 'themes.rc'
+
+
+def rc_path(path):
+    """How an include line names path: ~/… under the home folder, so the rc travels between stations."""
+    path = Path(path).expanduser()
+    try:
+        return '~/' + str(path.relative_to(Path.home()))
+    except ValueError:
+        return str(path)
 
 LEFT_W   = 27   # theme-list panel width
 PREC_W   = 22   # precedence panel width (2-char prefix + up to 20-char name)
@@ -352,7 +361,7 @@ def ensure_themes_rc(themes_rc, taskrc, all_themes, active_theme):
     for path in all_themes:
         is_active = bool(active_theme and path.resolve() == active_theme.resolve())
         prefix = '' if is_active else '#'
-        lines.append(f'{prefix}include {path}\n')
+        lines.append(f'{prefix}include {rc_path(path)}\n')
     themes_rc.write_text(''.join(lines))
 
     # Patch taskrc: comment out bare theme includes, inject themes.rc include
@@ -368,12 +377,12 @@ def ensure_themes_rc(themes_rc, taskrc, all_themes, active_theme):
                 else:
                     new_rc.append(line)
                 if not injected:
-                    new_rc.append(f'include {themes_rc}\n')
+                    new_rc.append(f'include {rc_path(themes_rc)}\n')
                     injected = True
             else:
                 new_rc.append(line)
         if not injected:
-            new_rc.append(f'include {themes_rc}\n')
+            new_rc.append(f'include {rc_path(themes_rc)}\n')
         taskrc.write_text(''.join(new_rc))
     except Exception:
         pass  # taskrc patch is best-effort; themes.rc still works if included manually
@@ -587,7 +596,7 @@ def apply_theme(themes_rc, theme_path, all_themes):
     for path in all_themes:
         is_active = path.resolve() == theme_path.resolve()
         prefix = '' if is_active else '#'
-        include_lines.append(f'{prefix}include {path}\n')
+        include_lines.append(f'{prefix}include {rc_path(path)}\n')
 
     themes_rc.write_text(''.join(preamble + include_lines))
 

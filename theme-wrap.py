@@ -105,6 +105,15 @@ THEME_SEARCH_PATHS = [
 ]
 
 
+def rc_path(path):
+    """How an include line names path: ~/… under the home folder, so the rc travels between stations."""
+    path = Path(path).expanduser()
+    try:
+        return '~/' + str(path.relative_to(Path.home()))
+    except ValueError:
+        return str(path)
+
+
 def get_report_themes():
     """Return {report_name: theme_stem} from report.*.theme= lines in themes.rc."""
     result = {}
@@ -149,10 +158,10 @@ def patch_themes_rc(theme_path):
             if p.resolve() == theme_path.resolve():
                 if not line.lstrip().startswith('#'):
                     already_active = True  # already the active theme — no patch needed
-                lines.append(f'include {p}\n')
+                lines.append(f'include {rc_path(p)}\n')
                 found = True
             else:
-                lines.append(f'#include {p}\n')
+                lines.append(f'#include {rc_path(p)}\n')
         else:
             lines.append(line)
 
@@ -160,7 +169,7 @@ def patch_themes_rc(theme_path):
         return None  # nothing to do, nothing to restore
 
     if not found:
-        lines.append(f'include {theme_path}\n')
+        lines.append(f'include {rc_path(theme_path)}\n')
 
     THEMES_RC.write_text(''.join(lines))
     return original
