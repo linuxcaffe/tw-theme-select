@@ -16,9 +16,13 @@ once configured.
 - `Enter` on a color opens the color picker; `w` writes a new precedence to the theme file
 - `Space` or `Enter` applies the selected theme (writes to `themes.rc`, never touches `.taskrc`)
 - `:` or `[` `]` change the report being previewed; `c` shows it with or without clog's rules
-- Per-report themes: configure `report.list.theme=dark-green-256` in `themes.rc` and
-  `tw list` automatically runs in green, then restores your default theme afterward
-- `tw theme list` opens the TUI pre-set to configure the `list` report's theme
+- `p` edits `rule.precedence.color` as a line (readline keys, Tab completion); `E` opens the theme
+  file in `$EDITOR` at that line
+- Per-report themes: `b` gives the report you're previewing the selected theme
+  (`report.list.theme=dark-green-256` in `themes.rc`), and `tw list` then runs in green and
+  restores your default theme afterward; `B` takes it back. The cursor always starts on the theme
+  tw really shows the report in
+- `tw theme list` opens the TUI on the `list` report
 - Requires Taskwarrior 2.6.x, Python 3.6+
 
 ## Why this exists
@@ -69,7 +73,7 @@ Then register the per-report switcher manually (see [Per-report themes](#per-rep
 
 ```bash
 theme-select             # browse themes, preview against 'next' report
-theme-select list        # preview against 'list', apply sets report.list.theme=
+theme-select list        # start on the 'list' report, at the theme tw shows it in
 theme-select ready       # preview against your 'ready' report (or any report name)
 theme-select calendar    # views that aren't report.* work too
 theme-select --dir PATH  # include an extra themes directory
@@ -80,17 +84,19 @@ theme-select 3 next      # run 'task next' once with theme 3
 **Display**
 
 ```
- header: version │ report │ theme n/N applied? │ ui mode · merge · clog
+ header: version │ tw list → its theme (◆ report / ● default) │ theme you're on │ ui · merge · clog
          rule.precedence.color=… (the selected rule highlighted, ✱ when unsaved)
-         report themes  list=… ready=…
+         report themes  list=… ready=…  (✗ theme not found, ? a name task doesn't know)
 ─ Themes ──────┬─ Preview · next ───────────────────┬─ Colors by precedence ─
- ● dark-256    │ (the report, in the theme's colors) │ ── precedence ──
-   light-256   │                                     │▶ 1 deleted   …
+●◆ dark-256   list │ (the report, in the theme's colors) │ ── precedence ──
+   light-256       │                                     │▶ 1 deleted   …
 ```
 
-`●` marks the applied theme (in configure mode: the report's theme), `✱` a theme with an unsaved
-precedence. The preview is the report as task draws it on a real terminal (a pseudo-tty), with
-the unsaved precedence applied, and through clog when clog is installed (`c` toggles it).
+`●` marks the default theme (the one `themes.rc` includes), `◆` the theme of the report you're
+previewing, when it has its own, and `✱` a theme with an unsaved precedence. On the right of a
+theme are the reports bound to it. The preview is the report as task draws it on a real terminal
+(a pseudo-tty), with the unsaved precedence applied, and through clog when clog is installed
+(`c` toggles it).
 
 **Light and dark.** The UI follows the selected theme: a theme with `light` in its name gets a light
 UI, one with `dark` a dark one, anything else your terminal's own colors. Moving through the list
@@ -104,17 +110,20 @@ flips it, which is jarring on purpose: a light theme can only be judged on a lig
 | `j` `k` | Move in the theme list (always) |
 | `g` / `G` | Top / bottom of the focused panel |
 | `Tab` | Focus themes ⇄ colors |
-| `Space`, `Enter` (themes) | Apply the selected theme (configure mode: set the report's theme) |
+| `Space`, `Enter` (themes) | Make the selected theme the default |
+| `b` / `B` | Bind the selected theme to the report you're previewing / unbind it |
 | `Shift-↑` `Shift-↓` (or `K` `J`) | Move the selected rule up / down in precedence |
 | `x` | Drop the selected rule from precedence |
 | `Enter` (colors) | Open the color picker for the selected color |
+| `p` | Edit `rule.precedence.color` as a line (see below) |
+| `E` | Open the theme file in `$EDITOR` at its `rule.precedence.color` line |
 | `w` | Write the theme's new precedence to its file |
 | `u` | Undo: back to the precedence in the theme file |
-| `:` | Preview another report (in configure mode: configure it) |
+| `:` | Preview another report (Tab completes); the cursor moves to its theme |
 | `[` `]` | Previous / next report |
 | `l` | Show / hide the colors panel |
 | `c` | clog on / off in the preview |
-| `e` | Open the theme file in `$EDITOR` |
+| `e` | Open the theme file in `$EDITOR` (a system theme is copied to `~/.task/themes` first) |
 | `r` | Refresh (clears caches, rereads themes.rc) |
 | `q`, `Esc` | Quit (asks first if a precedence is unsaved) |
 
@@ -140,7 +149,15 @@ The colors panel shows this directly:
 - **reports and interface**: header, label, calendar, history… colors. They aren't rules and have no rank.
 
 Shift-↑/↓ moves the whole rule the cursor is on; the header's `rule.precedence.color=` and the preview
-follow at once. Changes are kept per theme while you browse; `w` writes, `u` undoes, and quitting
+follow at once.
+
+`p` edits the list as a line instead, on the status bar: ←→, Home/End (Ctrl-A/E), Ctrl-K, Ctrl-U,
+Ctrl-W and Ctrl-Y work as in readline, and Tab completes a name from the rules and families task
+knows and the colors the theme defines (Tab again cycles). The preview follows when you pause
+typing; `Enter` keeps the result as an unsaved change (`w` writes it), `Esc` puts back what was
+there. A name that matches no color, or only colors that aren't rules, is pointed out: `foo`
+matches `color.footnote`, as task's own prefix matching would. `E` opens the theme file at the
+`rule.precedence.color` line instead (vi, vim, nvim, nano, emacs, micro and others take `+N`). Changes are kept per theme while you browse; `w` writes, `u` undoes, and quitting
 asks about any that are unsaved.
 
 ## Color editor
@@ -203,15 +220,21 @@ tw next    →  no override configured               →  task next  (default th
 
 The restore always happens — even if task exits with an error.
 
-### Configuring per-report themes interactively
+### Setting per-report themes interactively
 
 ```bash
-tw theme list    # opens TUI in configure mode for 'list'
-tw theme ready   # opens TUI in configure mode for 'ready'
+tw theme list    # opens the TUI on 'list'
 ```
 
-In configure mode, `Space`/`Enter` sets `report.<name>.theme=` in `themes.rc` rather
-than changing the global active theme.
+Preview a report (`:`, `[`, `]`, or name it on the command line) and the cursor goes to the theme
+`tw` shows it in. Move to another theme and press `b`: `report.<name>.theme=<theme>` is written to
+`themes.rc`. `B` removes it, and the report goes back to the default theme. `Enter` always sets
+the default theme; a report with its own keeps it (the status bar says so).
+
+The header lists every binding. A theme that can't be found is marked `✗`; a name that is neither
+a report, a command nor an alias of task is marked `?`. A binding matches what you type after
+`tw`, or the report tw works out (an alias, an abbreviation): `report.ghistory.theme` works for
+`tw ghistory`, not for `tw ghistory.monthly`.
 
 ### How the "theme-switch" wrapper works
 
@@ -239,8 +262,10 @@ Themes are discovered in this order (first match wins for duplicate names):
 
 ## Project status
 
-0.7.1 (0.7.0: header panel, light/dark UI, the colors panel sorted by precedence with live reordering,
-report switching, clog in the preview; 0.7.1: the color picker draws true colors).
+0.8.0: per-report themes in the main screen (`b`/`B`, the cursor follows the report, bindings
+checked), the precedence line editor (`p`) and `E`. 0.7: header panel, light/dark UI, the colors
+panel sorted by precedence with live reordering, report switching, clog in the preview, a color
+picker with true colors.
 
 ## Further reading
 
@@ -255,4 +280,4 @@ report switching, clog in the preview; 0.7.1: the color picker draws true colors
 - Language: Python 3
 - Requires: Taskwarrior 2.6.x, Python 3.6+
 - Platforms: Linux
-- Version: 0.7.1
+- Version: 0.8.0

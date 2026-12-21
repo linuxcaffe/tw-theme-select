@@ -97,7 +97,7 @@ import struct
 import locale
 from pathlib import Path
 
-VERSION = "0.7.1"
+VERSION = "0.8.0"
 
 THEME_SEARCH_PATHS = [
     Path.home() / '.task' / 'themes',
@@ -116,7 +116,7 @@ def rc_path(path):
     except ValueError:
         return str(path)
 
-LEFT_W   = 26   # theme-list panel width
+LEFT_W   = 32   # theme-list panel width
 LEGEND_W = 44   # colors panel width, at most; it narrows to 32 before it hides
 NAME_W   = 20   # colors panel: name column (without the "color." prefix)
 MIN_PREVIEW_W = 36
@@ -382,7 +382,9 @@ def get_valid_reports():
         # calendar, ghistory.monthly… aren't report.* but take a theme too
         commands = subprocess.run(['task', 'rc.hooks=off', '_commands'],
                                   capture_output=True, text=True, timeout=5).stdout.split()
-        return reports | {c for c in commands if not c.startswith('_')}
+        aliases = subprocess.run(['task', 'rc.hooks=off', '_aliases'],
+                                 capture_output=True, text=True, timeout=5).stdout.split()
+        return reports | set(aliases) | {c for c in commands if not c.startswith('_')}
     except Exception:
         return set()
 
@@ -713,6 +715,16 @@ def set_report_theme(themes_rc, report, theme_path):
         lines.append(new_line)
 
     themes_rc.write_text(''.join(lines))
+
+
+def unset_report_theme(themes_rc, report):
+    """Remove the report.<report>.theme= line(s) from themes.rc (commented ones stay)."""
+    key_re = re.compile(rf'^\s*report\.{re.escape(report)}\.theme\s*=')
+    try:
+        lines = themes_rc.read_text().splitlines(keepends=True)
+    except FileNotFoundError:
+        return
+    themes_rc.write_text(''.join(l for l in lines if not key_re.match(l)))
 
 
 # ── Apply theme (writes only to themes.rc) ────────────────────────────────────
@@ -1050,20 +1062,21 @@ def tw_clog_available():
 
 
 def get_report_names():
-    """(report names, colored built-in views that take no filter), for [ and ]."""
-    reports = set()
-    commands = set()
+    """(report names, colored built-in views that take no filter, every name task knows).
+    The first two are what [ and ] cycle through; the last checks report.<name>.theme lines."""
+    reports, commands, aliases = set(), set(), set()
     try:
-        out = subprocess.run(['task', 'rc.hooks=off', '_show'],
-                             capture_output=True, text=True, timeout=5).stdout
-        reports = {m.group(1) for m in re.finditer(r'^report\.([^.\s]+)\.columns=', out, re.M)}
-        commands = set(subprocess.run(['task', 'rc.hooks=off', '_commands'],
-                                      capture_output=True, text=True, timeout=5).stdout.split())
+        def ask(*args):
+            return subprocess.run(['task', 'rc.hooks=off'] + list(args),
+                                  capture_output=True, text=True, timeout=5).stdout
+        reports = {m.group(1) for m in re.finditer(r'^report\.([^.\s]+)\.columns=', ask('_show'), re.M)}
+        commands = set(ask('_commands').split())
+        aliases = set(ask('_aliases').split())
     except Exception:
         pass
     views = [v for v in ('calendar', 'summary', 'projects', 'tags', 'ghistory.monthly',
                          'history.monthly', 'burndown.daily', 'timesheet') if v in commands]
-    return sorted(reports), views
+    return sorted(reports), views, reports | commands | aliases
 
 
 # ── Small drawing helpers ──────────────────────────────────────────────────────
@@ -1110,32 +1123,108 @@ def wrap_segments(segments, width, indent=0):
     return lines
 
 
-# ── Vim-style command prompt ───────────────────────────────────────────────────
+# ── Line editor (readline keys) ────────────────────────────────────────────────
 
-def _read_command(stdscr, h, w, prompt_text=':', initial=''):
-    """Read a line on the status bar; return it stripped, or None on Esc / empty Enter."""
+def line_edit(scr, y, prompt, initial='', complete=None, seps=' ', on_idle=None, idle_ms=350):
+    """Edit one line at row y; return the text, or None on Esc.
+
+    Keys as in readline: ←→ Ctrl-B/F, Home/End Ctrl-A/E, Backspace, Del Ctrl-D, Ctrl-K (kill to
+    end), Ctrl-U (kill to start), Ctrl-W (kill word), Ctrl-Y (yank). Tab completes the word at the
+    cursor (words end at any of seps) from complete(prefix) -> [candidates]; Tab again cycles.
+    on_idle(text) runs when typing pauses for idle_ms and the text has changed, e.g. to redraw
+    a preview; the line is drawn again on top afterwards.
+    """
+    buf, pos, kill = initial, len(initial), ''
+    cycle = None             # (start, matches, index) while Tab is cycling
+    last_idle = initial
     curses.curs_set(1)
-    buf = initial
+    if on_idle:
+        scr.timeout(idle_ms)
     try:
         while True:
-            prompt = prompt_text + buf
-            put(stdscr, h - 1, 0, prompt[:w - 1].ljust(w - 1), curses.color_pair(CP_STATUS))
+            h, w = scr.getmaxyx()
+            avail = max(1, w - 1 - len(prompt))
+            off = max(0, pos - avail + 1)
+            text = prompt + buf[off:off + avail]
+            put(scr, y, 0, text.ljust(w - 1), curses.color_pair(CP_STATUS) | curses.A_BOLD, w - 1)
+            if cycle and len(cycle[1]) > 1:
+                opts = '  '.join(('[' + m + ']') if i == cycle[2] else m
+                                 for i, m in enumerate(cycle[1]))
+                put(scr, y - 1, 0, (' ' + opts).ljust(w - 1), curses.color_pair(CP_HEADER), w - 1)
             try:
-                stdscr.move(h - 1, min(len(prompt), w - 2))
+                scr.move(y, len(prompt) + pos - off)
             except curses.error:
                 pass
-            stdscr.refresh()
-            key = stdscr.getch()
+            scr.refresh()
+
+            key = scr.getch()
+            if key == -1:                                   # typing paused
+                if on_idle and buf != last_idle:
+                    last_idle = buf
+                    on_idle(buf)
+                continue
+            if key != 9:
+                cycle = None
             if key == 27:
                 return None
             elif key in (10, 13):
-                return buf.strip() or None
+                return buf
+            elif key in (curses.KEY_LEFT, 2):
+                pos = max(0, pos - 1)
+            elif key in (curses.KEY_RIGHT, 6):
+                pos = min(len(buf), pos + 1)
+            elif key in (curses.KEY_HOME, 1):
+                pos = 0
+            elif key in (curses.KEY_END, 5):
+                pos = len(buf)
             elif key in (curses.KEY_BACKSPACE, 127, 8):
-                buf = buf[:-1]
+                if pos:
+                    buf, pos = buf[:pos - 1] + buf[pos:], pos - 1
+            elif key in (curses.KEY_DC, 4):
+                buf = buf[:pos] + buf[pos + 1:]
+            elif key == 11:                                 # Ctrl-K
+                kill, buf = buf[pos:], buf[:pos]
+            elif key == 21:                                 # Ctrl-U
+                kill, buf, pos = buf[:pos], buf[pos:], 0
+            elif key == 23:                                 # Ctrl-W
+                start = pos
+                while start and buf[start - 1] in seps:
+                    start -= 1
+                while start and buf[start - 1] not in seps:
+                    start -= 1
+                kill, buf, pos = buf[start:pos], buf[:start] + buf[pos:], start
+            elif key == 25:                                 # Ctrl-Y
+                buf, pos = buf[:pos] + kill + buf[pos:], pos + len(kill)
+            elif key == 9 and complete:                     # Tab
+                if cycle:
+                    start, matches, i = cycle
+                    i = (i + 1) % len(matches)
+                    cycle = (start, matches, i)
+                    end = pos
+                    buf = buf[:start] + matches[i] + buf[end:]
+                    pos = start + len(matches[i])
+                    continue
+                start = pos
+                while start and buf[start - 1] not in seps:
+                    start -= 1
+                prefix = buf[start:pos]
+                matches = complete(prefix)
+                if not matches:
+                    curses.beep()
+                    continue
+                common = os.path.commonprefix(matches)
+                if len(matches) == 1 or len(common) > len(prefix):
+                    buf, pos = buf[:start] + common + buf[pos:], start + len(common)
+                    if len(matches) > 1:
+                        cycle = (start, matches, -1)
+                else:
+                    cycle = (start, matches, 0)
+                    buf, pos = buf[:start] + matches[0] + buf[pos:], start + len(matches[0])
             elif 32 <= key < 127:
-                buf += chr(key)
+                buf, pos = buf[:pos] + chr(key) + buf[pos:], pos + 1
     finally:
         curses.curs_set(0)
+        scr.timeout(-1)
 
 
 # ── The app ────────────────────────────────────────────────────────────────────
@@ -1145,14 +1234,13 @@ KEY_SHIFT_DOWN = {curses.KEY_SF, ord('J')}
 
 
 class App:
-    def __init__(self, stdscr, themes, themes_rc, taskrc, report, for_report=None):
+    def __init__(self, stdscr, themes, themes_rc, taskrc, report):
         self.scr        = stdscr
         self.themes     = themes
         self.themes_rc  = themes_rc
         self.taskrc     = taskrc
         self.report     = report
-        self.for_report = for_report          # configure mode: Enter sets report.<name>.theme
-        self.reports, self.views = get_report_names()   # for [ and ]
+        self.reports, self.views, self.known = get_report_names()
         self.focus      = 'themes'            # or 'colors'
         self.show_colors = True
         self.clog       = tw_clog_available()
@@ -1164,27 +1252,40 @@ class App:
         self.moved      = False               # the group under the cursor just moved
         self.message    = ''
         self.mode       = None
-        self.active     = self.get_active()
-        if self.active:
-            self.cursor = next((i for i, p in enumerate(themes)
-                                if p.resolve() == self.active.resolve()), 0)
+        self.reload()
+        self.follow_report()
 
     # ── state ──────────────────────────────────────────────────────────────────
-
-    @property
-    def configure_mode(self):
-        return self.for_report is not None
 
     def theme(self):
         return self.themes[self.cursor]
 
-    def get_active(self):
-        if self.configure_mode:
-            return get_report_theme_path(self.themes_rc, self.for_report)
-        return get_active_theme(self.themes_rc, self.taskrc)
+    def reload(self):
+        """Reread themes.rc: the default theme and the report.<name>.theme bindings."""
+        self.default = get_active_theme(self.themes_rc, self.taskrc)
+        self.bound   = get_report_themes(self.themes_rc)
 
-    def is_active(self, path):
-        return bool(self.active and path.resolve() == self.active.resolve())
+    @staticmethod
+    def same(a, b):
+        return bool(a and b and a.resolve() == b.resolve())
+
+    def is_default(self, path):
+        return self.same(path, self.default)
+
+    def report_theme(self, report=None):
+        """(path, bound): the theme tw shows report in, and whether report.<name>.theme says so."""
+        stem = self.bound.get(report or self.report)
+        if stem:
+            return _resolve_theme_stem(stem), True
+        return self.default, False
+
+    def follow_report(self):
+        """Put the cursor on the theme tw shows the current report in."""
+        path, _ = self.report_theme()
+        for i, p in enumerate(self.themes):
+            if self.same(p, path):
+                self.cursor = i
+                return
 
     def saved_tokens(self, path=None):
         prec = get_rule_precedence(self.taskrc, path or self.theme())
@@ -1239,14 +1340,13 @@ class App:
         theme = self.theme()
         lines = []
 
-        # 1: where you are
-        if self.configure_mode:
-            target = [(' setting the theme for ', D), (self.for_report, H | B)]
-        else:
-            target = [(' report ', D), (self.report, H | B)]
-        status = '● applied' if self.is_active(theme) else 'preview'
-        left = [(f' theme-select {VERSION} ', H | B), (' │', D)] + target + \
-               [('  │ theme ', D), (theme.stem, H | B), (f' {status}', D),
+        # 1: where you are: the report, the theme tw shows it in, the theme you're on
+        shown, bound = self.report_theme()
+        left = [(f' theme-select {VERSION} ', H | B), (' │ tw ', D), (self.report, H | B),
+                (' → ', D), (shown.stem if shown else '(none)', H),
+                (' ◆ report theme' if bound else ' ● default theme', D),
+                ('  │ ', D), (theme.stem, H | B),
+                (' in use' if self.same(theme, shown) else ' preview', D),
                 (f'  {self.cursor + 1}/{len(self.themes)}', D)]
         merge = get_color_merge(self.taskrc, theme)
         right = [(f'ui {UI["mode"]}', D),
@@ -1273,15 +1373,26 @@ class App:
             segs.append(('  ✱ unsaved: w write, u undo', WN | B))
         lines += wrap_segments(segs, w - 1, indent=len(segs[0][0]))[:3]
 
-        # 4: the per-report themes, this report's first
-        rt = get_report_themes(self.themes_rc)
+        # 4: the report themes, this report's first; ✗ a theme not found, ? a name task doesn't know
+        rt = self.bound
         if rt:
             segs = [(' report themes ', D)]
-            cur = self.for_report or self.report
-            for name in sorted(rt, key=lambda r: (r != cur, r)):
-                attr = (H | B) if name == cur else H
-                segs += [(f' {name}', attr), (f'={rt[name]}', D)]
-            lines.append(segs)
+            problems = set()
+            for name in sorted(rt, key=lambda r: (r != self.report, r)):
+                attr = (H | B) if name == self.report else H
+                if self.known and name not in self.known:
+                    segs.append((f' {name}?', WN | B))
+                    problems.add('? task has no report or command of that name')
+                else:
+                    segs.append((f' {name}', attr))
+                if _resolve_theme_stem(rt[name]) is None:
+                    segs.append((f'={rt[name]}✗', WN | B))
+                    problems.add('✗ theme not found')
+                else:
+                    segs.append((f'={rt[name]}', D))
+            for p in sorted(problems):
+                segs.append((f'   {p}', WN))
+            lines += wrap_segments(segs, w - 1, indent=len(segs[0][0]))[:2]
         return lines
 
     # ── drawing ────────────────────────────────────────────────────────────────
@@ -1342,21 +1453,39 @@ class App:
             self.scroll = self.cursor
         elif self.cursor >= self.scroll + body_h:
             self.scroll = self.cursor - body_h + 1
+        shown, _ = self.report_theme()
+        users = {}                                  # theme stem → reports bound to it
+        for rep, stem in self.bound.items():
+            users.setdefault(stem, []).append(rep)
         for i in range(self.scroll, min(len(self.themes), self.scroll + body_h)):
             path = self.themes[i]
             y = body_y + i - self.scroll
-            mark = '●' if self.is_active(path) else ' '
-            dirty = '✱' if str(path) in self.pending else ' '
-            label = f' {mark}{dirty}{path.stem}'[:LEFT_W].ljust(LEFT_W)
+            d = '●' if self.is_default(path) else ' '
+            r = '◆' if self.bound.get(self.report) == path.stem else ' '
+            p = '✱' if str(path) in self.pending else ' '
+            label = f'{d}{r}{p}{path.stem}'
+            note = ','.join(sorted(users.get(path.stem, [])))
+            room = LEFT_W - len(label) - 2
+            if note and room >= 3:
+                note = note if len(note) <= room else note[:room - 1] + '…'
+            else:
+                note = ''
             if i == self.cursor:
                 attr = curses.color_pair(CP_SELECTED if self.focus == 'themes' else CP_TITLE) | curses.A_BOLD
                 if self.focus != 'themes':
                     attr |= curses.A_REVERSE
-            elif self.is_active(path):
-                attr = curses.color_pair(CP_ACTIVE) | curses.A_BOLD
+                note_attr = attr
             else:
-                attr = None
-            put(self.scr, y, 0, label, attr)
+                if self.same(path, shown):
+                    attr = curses.color_pair(CP_ACTIVE) | curses.A_BOLD
+                elif self.is_default(path) or r == '◆':
+                    attr = curses.color_pair(CP_ACTIVE)
+                else:
+                    attr = None
+                note_attr = curses.color_pair(CP_DIM)
+            put(self.scr, y, 0, label.ljust(LEFT_W), attr, LEFT_W)
+            if note:
+                put(self.scr, y, LEFT_W - len(note) - 1, note, note_attr)
 
     def preview_lines(self, L):
         return get_preview(self.taskrc, self.theme(), self.report, L['prev_w'] - 1,
@@ -1427,12 +1556,11 @@ class App:
         if self.message:
             bar = '  ' + self.message
         elif self.focus == 'colors' and L['colors']:
-            bar = ('  ↑↓ colors  ⇧↑↓/J K move rank  x drop  Enter edit color  '
-                   'w write  u undo  Tab themes  q quit')
+            bar = ('  ↑↓ colors  ⇧↑↓/J K move rank  x drop  p edit precedence  E in $EDITOR  '
+                   'Enter edit color  w write  u undo  Tab themes  q quit')
         else:
-            act = f'set {self.for_report} theme' if self.configure_mode else 'apply'
-            bar = (f'  ↑↓ jk themes  Enter {act}  Tab colors  : report  [ ] next report  '
-                   f'l colors  c clog  e edit  r refresh  q quit')
+            bar = (f'  ↑↓ jk themes  Enter default theme  b/B bind/unbind {self.report}  '
+                   f': [ ] report  p precedence  Tab colors  l c e E r  q quit')
         put(self.scr, h - 1, 0, bar[:w - 1].ljust(w - 1), curses.color_pair(CP_STATUS))
 
     # ── colors panel navigation and precedence moves ───────────────────────────
@@ -1514,9 +1642,9 @@ class App:
         self.themes[self.cursor] = dest
         if str(path) in self.pending:
             self.pending[str(dest)] = self.pending.pop(str(path))
-        if was_active and was_active.resolve() == path.resolve():
+        if self.same(was_active, path):
             apply_theme(self.themes_rc, dest, self.themes)
-        self.active = self.get_active()
+        self.reload()
         return dest, f"copied to {rc_path(dest)} (system themes are read-only); "
 
     def write_precedence(self):
@@ -1557,10 +1685,99 @@ class App:
 
     def set_report(self, name):
         self.report = name
-        if self.configure_mode:
-            self.for_report = name
-            self.active = self.get_active()
-        self.message = f"report: {name}"
+        self.follow_report()
+        shown, bound = self.report_theme()
+        where = f"its own theme, {shown.stem}" if bound else \
+                f"the default theme, {shown.stem if shown else '(none)'}"
+        self.message = f"tw {name} shows {where}"
+        if self.known and name not in self.known:
+            self.message += f"   (task knows no report or command '{name}')"
+
+    def bind(self):
+        path = self.theme()
+        if self.bound.get(self.report) == path.stem:
+            self.message = f"tw {self.report} already uses {path.stem}"
+            return
+        set_report_theme(self.themes_rc, self.report, path)
+        self.reload()
+        self.message = f"tw {self.report} now shows {path.stem}   (report.{self.report}.theme in themes.rc)"
+
+    def unbind(self):
+        if self.report not in self.bound:
+            self.message = f"{self.report} has no theme of its own: it shows the default theme"
+            return
+        unset_report_theme(self.themes_rc, self.report)
+        self.reload()
+        self.follow_report()
+        self.message = f"tw {self.report} back to the default theme, " \
+                       f"{self.default.stem if self.default else '(none)'}"
+
+    def precedence_candidates(self, prefix, taken=()):
+        """Names worth typing in rule.precedence.color: every task-coloring rule and family."""
+        names = {n[len('color.'):] for n in RULE_EXACT}
+        names |= {f[len('color.'):] for f in RULE_FAMILIES}
+        names |= {n[len('color.'):] for n in self.entries() if is_rule_color(n)}
+        return sorted(n for n in names if n.startswith(prefix) and n not in taken)
+
+    def edit_precedence(self):
+        """p: edit rule.precedence.color as a line; the preview follows when typing pauses."""
+        h, w = self.scr.getmaxyx()
+        key = str(self.theme())
+        before = self.pending.get(key)
+        parse = lambda text: [t.strip() for t in text.split(',') if t.strip()]
+
+        def idle(text):                     # the preview and colors follow as you type
+            self.set_tokens(parse(text))
+            self.draw()
+
+        text = line_edit(self.scr, h - 1, ' rule.precedence.color=', ','.join(self.tokens()),
+                         complete=lambda pre: self.precedence_candidates(pre.strip(), set()),
+                         seps=',', on_idle=idle)
+        if text is None:
+            if before is None:
+                self.pending.pop(key, None)
+            else:
+                self.pending[key] = before
+            self.message = "precedence edit cancelled"
+            return
+        toks = parse(text)
+        self.set_tokens(toks)
+        rows = build_color_rows(self.entries(), toks)
+        empty = [toks[r[1]] for r in rows if r[0] == 'empty']
+        dead = sorted({toks[r[1]] for r in rows if r[0] == 'member' and not is_rule_color(r[2])})
+        notes = []
+        if empty:
+            notes.append(f"match no color: {', '.join(empty)}")
+        if dead:
+            notes.append(f"color no task: {', '.join(dead)}")
+        state = 'unsaved: w write, u undo' if key in self.pending else 'unchanged'
+        self.message = f"precedence {state}" + (f"   ({'; '.join(notes)})" if notes else '')
+
+    def open_in_editor(self, at_precedence=False):
+        """e: the theme file in $EDITOR; E: the same, at its rule.precedence.color line."""
+        if at_precedence and str(self.theme()) in self.pending:
+            self.message = "this theme's precedence is unsaved: w writes it, u undoes it, then E"
+            return
+        dest, note = self.writable_theme()
+        if dest is None:
+            self.message = note
+            return
+        editor = os.environ.get('VISUAL') or os.environ.get('EDITOR') or 'vi'
+        cmd = editor.split()
+        if at_precedence:
+            lines = dest.read_text().splitlines()
+            n = next((i + 1 for i, l in enumerate(lines)
+                      if re.match(r'^\s*rule\.precedence\.color\s*=', l)), len(lines))
+            if os.path.basename(cmd[0]) in ('vi', 'vim', 'nvim', 'view', 'nano', 'emacs',
+                                            'micro', 'joe', 'ne', 'mcedit', 'kak'):
+                cmd.append(f'+{n}')
+        curses.endwin()
+        subprocess.run(cmd + [str(dest)])
+        self.scr.refresh()
+        self.scr.clear()
+        self.clear_caches()
+        self.reload()
+        self.message = note + f"back from {os.path.basename(cmd[0])}"
 
     def cycle_report(self, step):
         names = self.reports + self.views
@@ -1666,14 +1883,19 @@ class App:
             self.edit_color()
         elif key in (ord(' '), 10, 13):
             path = self.theme()
-            if self.configure_mode:
-                set_report_theme(self.themes_rc, self.for_report, path)
-                self.message = f"report.{self.for_report}.theme={path.stem}"
-            else:
-                apply_theme(self.themes_rc, path, self.themes)
-                self.message = f"applied {path.stem}"
-            self.active = path
+            apply_theme(self.themes_rc, path, self.themes)
+            self.reload()
             _preview_cache.clear()
+            self.message = f"default theme: {path.stem}"
+            shown, bound = self.report_theme()
+            if bound and not self.same(shown, path):
+                self.message += f"   (tw {self.report} keeps its own, {shown.stem}: B unbinds it)"
+        elif key == ord('b'):
+            self.bind()
+        elif key == ord('B'):
+            self.unbind()
+        elif key == ord('p'):
+            self.edit_precedence()
 
         elif key == ord('c'):
             if tw_clog_available():
@@ -1682,7 +1904,10 @@ class App:
             else:
                 self.message = "clog isn't installed (tw -I clog)"
         elif key == ord(':'):
-            cmd = _read_command(self.scr, h, w, ': report ')
+            names = sorted(set(self.reports + self.views) | set(self.bound))
+            cmd = line_edit(self.scr, h - 1, ' report: ', '',
+                            complete=lambda pre: [n for n in names if n.startswith(pre)])
+            cmd = (cmd or '').strip()
             if cmd in ('q', 'Q'):
                 return not self.confirm_quit()
             elif cmd:
@@ -1693,29 +1918,25 @@ class App:
             self.cycle_report(-1)
 
         elif key == ord('e'):
-            editor = os.environ.get('VISUAL') or os.environ.get('EDITOR') or 'vi'
-            curses.endwin()
-            subprocess.run([editor, str(self.theme())])
-            self.scr.refresh()
-            self.clear_caches()
-            self.active = self.get_active()
-            self.message = f"back from {os.path.basename(editor)}"
+            self.open_in_editor()
+        elif key == ord('E'):
+            self.open_in_editor(at_precedence=True)
         elif key == ord('r'):
             self.clear_caches()
-            self.active = self.get_active()
-            self.reports, self.views = get_report_names()
+            self.reload()
+            self.reports, self.views, self.known = get_report_names()
             self.message = "refreshed"
         elif key == curses.KEY_RESIZE:
             self.scr.clear()
         return True
 
 
-def run(stdscr, themes, themes_rc, taskrc, report, for_report=None):
+def run(stdscr, themes, themes_rc, taskrc, report):
     if not themes:
         stdscr.addstr(0, 0, "No .theme files found")
         stdscr.getch()
         return
-    App(stdscr, themes, themes_rc, taskrc, report, for_report).run()
+    App(stdscr, themes, themes_rc, taskrc, report).run()
 
 
 # ── Entry point ────────────────────────────────────────────────────────────────
@@ -1803,19 +2024,18 @@ def main():
     active_theme = get_active_theme(themes_rc, taskrc)
     ensure_themes_rc(themes_rc, taskrc, themes, active_theme)
 
-    for_report     = report               # None = normal mode
     preview_report = report or 'next'     # always have a report to preview
 
-    if for_report is not None:
+    if report is not None:
         valid = get_valid_reports()
-        if valid and for_report not in valid:
-            print(f"theme-select: '{for_report}' is not a recognized report name", file=sys.stderr)
+        if valid and report not in valid:
+            print(f"theme-select: '{report}' is not a report or command task knows", file=sys.stderr)
             sys.exit(1)
 
     locale.setlocale(locale.LC_ALL, '')
     os.environ.setdefault('ESCDELAY', '25')     # Esc acts at once, not after curses' 1 s wait
     try:
-        curses.wrapper(run, themes, themes_rc, taskrc, preview_report, for_report)
+        curses.wrapper(run, themes, themes_rc, taskrc, preview_report)
     except KeyboardInterrupt:
         pass
 
