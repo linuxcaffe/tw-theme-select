@@ -97,7 +97,7 @@ import struct
 import locale
 from pathlib import Path
 
-VERSION = "0.7.0"
+VERSION = "0.7.1"
 
 THEME_SEARCH_PATHS = [
     Path.home() / '.task' / 'themes',
@@ -230,7 +230,7 @@ def _ansi_pair(fg, bg):
     key = (fg, bg)
     if key not in _ansi_pairs:
         n = _ansi_next[0]
-        if n >= curses.COLOR_PAIRS:
+        if n >= min(curses.COLOR_PAIRS, 256):
             return CP_BASE
         try:
             curses.init_pair(n, fg, bg)
@@ -239,6 +239,47 @@ def _ansi_pair(fg, bg):
         _ansi_next[0] += 1
         _ansi_pairs[key] = n
     return _ansi_pairs[key]
+
+
+def reset_ansi_pairs():
+    """Start the dynamic pairs over. Call before a frame that redraws every cell: a pair
+    number above 255 can't be expressed in a curses attribute (color_pair(300) is pair 44),
+    so the pool is small and gets reused frame by frame."""
+    _ansi_pairs.clear()
+    _ansi_next[0] = _ANSI_BASE
+
+
+def ui_sgr():
+    """The SGR sequence for the UI's own fg/bg, as raw ANSI ('' in 'term' mode)."""
+    parts = ['0']
+    for val, base8, ext in ((UI['fg'], 30, 38), (UI['bg'], 40, 48)):
+        if val == -1:
+            continue
+        parts.append(f'{base8 + val}' if val < 8 else f'{ext};5;{val}')
+    return '\x1b[' + ';'.join(parts) + 'm'
+
+
+_RAW_TOKEN = re.compile(r'\x1b\[[0-9;]*m|.', re.DOTALL)
+
+def raw_line(line, width):
+    """An ANSI line clipped/padded to width visible columns, resets mapped to the UI colors."""
+    base = ui_sgr()
+    out, n = [base], 0
+    for tok in _RAW_TOKEN.findall(line):
+        if tok.startswith('\x1b['):
+            out.append(base if tok in ('\x1b[0m', '\x1b[m') else tok)
+        elif n < width:
+            out.append(tok)
+            n += 1
+    out.append(base + ' ' * (width - n) + '\x1b[0m')
+    return ''.join(out)
+
+
+def write_raw(y, x, text):
+    """Write raw ANSI at screen (y, x), behind curses' back; the cursor is saved and restored.
+    For what curses can't draw (256 different backgrounds at once); the caller repaints after."""
+    sys.stdout.write(f'\x1b7\x1b[{y + 1};{x + 1}H{text}\x1b8')
+    sys.stdout.flush()
 
 
 # ── ANSI → curses ──────────────────────────────────────────────────────────────
@@ -790,24 +831,53 @@ def get_color_swatches(taskrc, theme_path, cols):
     return lines
 
 
+_sample_cache = {}   # color value → (ansi sample line, error)
+
+def color_sample(value):
+    """How task draws value, from 'task color <value>': (ansi line, None) or (None, error)."""
+    if value in _sample_cache:
+        return _sample_cache[value]
+    result = (None, '')
+    if value.strip():
+        try:
+            env = dict(os.environ, TERM='xterm-256color')
+            raw = _run_in_pty(['task', 'rc.color=on', 'rc.hooks=off', 'rc.verbose=nothing',
+                               'color'] + value.split(), env=env, cols=100, rows=40)
+            lines = _clean_pty(raw).splitlines()
+            if 'Your sample:' in [_strip_ansi(l).strip() for l in lines]:
+                i = [_strip_ansi(l).strip() for l in lines].index('Your sample:')
+                sample = next((l for l in lines[i + 1:] if _strip_ansi(l).strip()), '')
+                result = (sample.strip(' '), None)
+            else:
+                err = next((_strip_ansi(l).strip() for l in lines
+                            if _strip_ansi(l).strip() and 'override' not in l), 'not a color')
+                result = (None, err)
+        except Exception as e:
+            result = (None, str(e))
+    _sample_cache[value] = result
+    return result
+
+
 def color_picker_popup(stdscr, taskrc, theme_path, color_name, current_value):
     """
     Popup editor for a single theme color entry.
-    Shows 'task colors' swatch as scrollable reference.
+    Shows 'task colors' swatch as scrollable reference, and the value as task draws it.
     Two input fields: fg / bg (Tab to switch).
     Returns new value string, or None if cancelled.
+
+    The swatch and the sample are written as raw ANSI over the window: the swatch has
+    256 backgrounds, more color pairs than curses attributes can name.
     """
     h, w = stdscr.getmaxyx()
-    pop_h = min(h - 2, 38)
-    pop_w = min(w - 2, 84)
+    inner_w = min(w - 4, 82)
+    swatch_lines = get_color_swatches(taskrc, theme_path, inner_w)
+    # rows: border, swatch, blank, fg, bg, blank, sample, blank, hint, border
+    pop_h = min(h - 2, len(swatch_lines) + 9)
+    pop_w = inner_w + 2
     pop_y = max(0, (h - pop_h) // 2)
     pop_x = max(0, (w - pop_w) // 2)
-    inner_w = pop_w - 2
+    swatch_h = max(1, pop_h - 9)
 
-    # swatch area = popup minus: 2 borders + 1 title + 1 blank + 2 inputs + 1 preview + 1 hint
-    swatch_h = max(3, pop_h - 8)
-
-    swatch_lines = get_color_swatches(taskrc, theme_path, inner_w)
     fg_input, bg_input = _parse_color_value(current_value)
     swatch_scroll = 0
     focus = 0   # 0=fg, 1=bg
@@ -815,69 +885,53 @@ def color_picker_popup(stdscr, taskrc, theme_path, color_name, current_value):
     win = curses.newwin(pop_h, pop_w, pop_y, pop_x)
     win.keypad(True)
     win.bkgd(' ', curses.color_pair(CP_BASE))
+    dim = curses.color_pair(CP_DIM)
 
     while True:
         win.erase()
-        win.box()
-
-        # Title
-        title = f' {color_name} '
+        line = curses.color_pair(CP_LINE)
+        put(win, 0, 0, '┌' + '─' * inner_w + '┐', line)
+        for y in range(1, pop_h - 1):
+            put(win, y, 0, '│', line)
+            put(win, y, pop_w - 1, '│', line)
         try:
-            win.addstr(0, max(1, (pop_w - len(title)) // 2), title,
-                       curses.A_BOLD | curses.color_pair(CP_HEADER))
+            win.addstr(pop_h - 1, 0, '└' + '─' * inner_w + '┘', line)
         except curses.error:
-            pass
+            pass    # the bottom-right cell raises, but is written
+        title = f' {color_name} '
+        put(win, 0, max(1, (pop_w - len(title)) // 2), title,
+            curses.A_BOLD | curses.color_pair(CP_TITLE))
 
-        # Swatch
+        base = 1 + swatch_h + 1
+        for row, label, text, on in ((base, 'fg ', fg_input, focus == 0),
+                                     (base + 1, 'bg ', bg_input, focus == 1)):
+            put(win, row, 2, label, dim)
+            attr = curses.color_pair(CP_SELECTED) if on else curses.color_pair(CP_BASE) | curses.A_UNDERLINE
+            put(win, row, 5, (text + ' ').ljust(inner_w - 6), attr, inner_w - 6)
+        value = _rebuild_color_value(fg_input, bg_input)
+        sample, err = color_sample(value)
+        put(win, base + 3, 2, 'as task draws it ', dim)
+        if err:
+            put(win, base + 3, 19, err, curses.color_pair(CP_WARN), inner_w - 19)
+        elif not value:
+            put(win, base + 3, 19, '(no color)', dim)
+        hint = ' Tab fg/bg   ↑↓ scroll   Enter apply   Esc cancel'
+        put(win, pop_h - 2, 1, hint.ljust(inner_w), curses.color_pair(CP_STATUS), inner_w)
+        win.refresh()
+
+        # raw ANSI over the window: the swatch, then the sample
         for i in range(swatch_h):
             src_i = i + swatch_scroll
-            if src_i >= len(swatch_lines):
-                break
-            addstr_ansi(win, 1 + i, 1, swatch_lines[src_i], inner_w)
+            line = swatch_lines[src_i] if src_i < len(swatch_lines) else ''
+            write_raw(pop_y + 1 + i, pop_x + 1, raw_line(line, inner_w))
+        if sample:
+            write_raw(pop_y + base + 3, pop_x + 19, raw_line(f' {sample} ', inner_w - 19))
 
-        base = 1 + swatch_h + 1   # row after blank separator
-
-        # fg field
-        fg_attr = curses.A_REVERSE if focus == 0 else 0
-        fg_disp = (fg_input + ' ').ljust(inner_w - 4)[:inner_w - 4]
-        try:
-            win.addstr(base,     1, 'fg: ')
-            win.addstr(base,     5, fg_disp, fg_attr)
-        except curses.error:
-            pass
-
-        # bg field
-        bg_attr = curses.A_REVERSE if focus == 1 else 0
-        bg_disp = (bg_input + ' ').ljust(inner_w - 4)[:inner_w - 4]
-        try:
-            win.addstr(base + 1, 1, 'bg: ')
-            win.addstr(base + 1, 5, bg_disp, bg_attr)
-        except curses.error:
-            pass
-
-        # Preview: render a sample in the described color
-        preview_val = _rebuild_color_value(fg_input, bg_input)
-        sample = f"  {preview_val or '(none)'}  "
-        try:
-            win.addstr(base + 2, 1, 'preview: ')
-            addstr_ansi(win, base + 2, 10, sample, inner_w - 10)
-        except curses.error:
-            pass
-
-        # Hint
-        hint = ' Tab fg/bg   ↑↓ scroll   Enter apply   Esc cancel'
-        try:
-            win.addstr(pop_h - 2, 1, hint[:inner_w], curses.color_pair(CP_STATUS))
-        except curses.error:
-            pass
-
-        win.refresh()
         key = win.getch()
-
         if key == 27:
             return None
         elif key in (10, 13):
-            return _rebuild_color_value(fg_input, bg_input)
+            return value
         elif key == ord('\t'):
             focus = 1 - focus
         elif key == curses.KEY_UP:
@@ -1244,6 +1298,7 @@ class App:
         scr = self.scr
         h, w = scr.getmaxyx()
         scr.erase()
+        reset_ansi_pairs()
         hdr = self.header_lines(w)
         L = self.layout(h, w, len(hdr))
 
@@ -1758,6 +1813,7 @@ def main():
             sys.exit(1)
 
     locale.setlocale(locale.LC_ALL, '')
+    os.environ.setdefault('ESCDELAY', '25')     # Esc acts at once, not after curses' 1 s wait
     try:
         curses.wrapper(run, themes, themes_rc, taskrc, preview_report, for_report)
     except KeyboardInterrupt:

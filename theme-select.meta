@@ -2,7 +2,7 @@
 # ncurses TUI for previewing and selecting Taskwarrior color themes, with per-report theme switching
 
 name=theme-select
-version=0.7.0
+version=0.7.1
 type=wrapper
 description=ncurses TUI for previewing and selecting Taskwarrior color themes, with per-report theme switching
 repo=https://github.com/linuxcaffe/tw-theme-select
@@ -10,7 +10,7 @@ base_url=https://raw.githubusercontent.com/linuxcaffe/tw-theme-select/main
 files=theme-select.py:script,theme-wrap.py:script,README.md:doc
 tags=theme, color, reports, preview, tui, wrapper
 
-checksums=f7ec9e23d658691c87eb41bebafc829e6fc377d1d1be0226f70b280e0798d238,2d4396c23baf7f4ca90b0e032d26e301aa95bf53b3d640d90ecc50e546b640ca,759f6ab3e36ce23829dbeed5a3dd2460ee764ad61e96c06f379b83edaddc2bad
+checksums=32982880a9be5ba0bdb42e445e4812e5b35a72a564bdb2f9a1a62c421e5ef4ef,2d4396c23baf7f4ca90b0e032d26e301aa95bf53b3d640d90ecc50e546b640ca,ed7a98d3b384724fb4abe360dc0cb4298008749775c5e29dce1728692f715279
 
 author=linuxcaffe + claude 4.6
 license=MIT

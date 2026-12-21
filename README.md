@@ -239,8 +239,8 @@ Themes are discovered in this order (first match wins for duplicate names):
 
 ## Project status
 
-0.7.0: header panel, light/dark UI, the colors panel sorted by precedence with live reordering,
-report switching, clog in the preview.
+0.7.1 (0.7.0: header panel, light/dark UI, the colors panel sorted by precedence with live reordering,
+report switching, clog in the preview; 0.7.1: the color picker draws true colors).
 
 ## Further reading
 
@@ -255,4 +255,4 @@ report switching, clog in the preview.
 - Language: Python 3
 - Requires: Taskwarrior 2.6.x, Python 3.6+
 - Platforms: Linux
-- Version: 0.7.0
+- Version: 0.7.1
