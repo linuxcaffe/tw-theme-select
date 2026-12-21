@@ -9,16 +9,17 @@ once configured.
 
 ## TL;DR
 
-- Full-screen three-panel TUI: theme list | live report preview | color legend
-- Navigate the list — preview updates instantly as you move
-- `l` opens the color legend panel; `Tab` focuses it; `Enter` opens the color picker
-- Edit any theme color interactively with a scrollable swatch reference
+- Full-screen TUI: a header panel over three panels: themes | live report preview | colors
+- Navigate the list and the preview updates instantly; the whole UI turns light or dark with the theme
+- The Colors panel is the legend **sorted by `rule.precedence.color`**: Shift-↑/↓ moves a rule up or
+  down and the preview recolors on the spot
+- `Enter` on a color opens the color picker; `w` writes a new precedence to the theme file
 - `Space` or `Enter` applies the selected theme (writes to `themes.rc`, never touches `.taskrc`)
-- `e` opens the selected theme file in `$EDITOR`
+- `:` or `[` `]` change the report being previewed; `c` shows it with or without clog's rules
 - Per-report themes: configure `report.list.theme=dark-green-256` in `themes.rc` and
   `tw list` automatically runs in green, then restores your default theme afterward
 - `tw theme list` opens the TUI pre-set to configure the `list` report's theme
-- Requires Taskwarrior 2.6.0+, Python 3.6+
+- Requires Taskwarrior 2.6.x, Python 3.6+
 
 ## Why this exists
 
@@ -70,56 +71,91 @@ Then register the per-report switcher manually (see [Per-report themes](#per-rep
 theme-select             # browse themes, preview against 'next' report
 theme-select list        # preview against 'list', apply sets report.list.theme=
 theme-select ready       # preview against your 'ready' report (or any report name)
+theme-select calendar    # views that aren't report.* work too
 theme-select --dir PATH  # include an extra themes directory
+theme-select -l          # list the themes, numbered
+theme-select 3 next      # run 'task next' once with theme 3
 ```
+
+**Display**
+
+```
+ header: version │ report │ theme n/N applied? │ ui mode · merge · clog
+         rule.precedence.color=… (the selected rule highlighted, ✱ when unsaved)
+         report themes  list=… ready=…
+─ Themes ──────┬─ Preview · next ───────────────────┬─ Colors by precedence ─
+ ● dark-256    │ (the report, in the theme's colors) │ ── precedence ──
+   light-256   │                                     │▶ 1 deleted   …
+```
+
+`●` marks the applied theme (in configure mode: the report's theme), `✱` a theme with an unsaved
+precedence. The preview is the report as task draws it on a real terminal (a pseudo-tty), with
+the unsaved precedence applied, and through clog when clog is installed (`c` toggles it).
+
+**Light and dark.** The UI follows the selected theme: a theme with `light` in its name gets a light
+UI, one with `dark` a dark one, anything else your terminal's own colors. Moving through the list
+flips it, which is jarring on purpose: a light theme can only be judged on a light background.
 
 **Keys**
 
 | Key | Action |
 |-----|--------|
-| `↑` `↓` | Navigate theme list (or legend when focused) |
-| `j` `k` | Navigate theme list (always) |
-| `Space` or `Enter` | Apply selected theme |
-| `l` | Toggle color legend panel |
-| `Tab` | Focus / unfocus the legend panel |
-| `Enter` (legend focused) | Open color picker for selected attribute |
-| `g` / `G` | Jump to top / bottom of theme list or legend |
-| `e` | Open selected theme file in `$EDITOR` |
-| `r` | Refresh (clears cache, re-reads themes.rc, rescans) |
-| `q` or `Esc` | Quit |
+| `↑` `↓` `PgUp` `PgDn` | Move in the focused panel |
+| `j` `k` | Move in the theme list (always) |
+| `g` / `G` | Top / bottom of the focused panel |
+| `Tab` | Focus themes ⇄ colors |
+| `Space`, `Enter` (themes) | Apply the selected theme (configure mode: set the report's theme) |
+| `Shift-↑` `Shift-↓` (or `K` `J`) | Move the selected rule up / down in precedence |
+| `x` | Drop the selected rule from precedence |
+| `Enter` (colors) | Open the color picker for the selected color |
+| `w` | Write the theme's new precedence to its file |
+| `u` | Undo: back to the precedence in the theme file |
+| `:` | Preview another report (in configure mode: configure it) |
+| `[` `]` | Previous / next report |
+| `l` | Show / hide the colors panel |
+| `c` | clog on / off in the preview |
+| `e` | Open the theme file in `$EDITOR` |
+| `r` | Refresh (clears caches, rereads themes.rc) |
+| `q`, `Esc` | Quit (asks first if a precedence is unsaved) |
 
-**Display**
+The colors panel needs about 96 columns in all; a smaller font is the usual way to get room.
 
-```
-[ theme list  ] | [ report preview (live, full color) ] | [ color legend ]
-```
+## Color precedence
 
-The left panel lists all discovered themes; the active theme is marked `●`.
-The middle panel shows a live preview of the selected theme rendered in full color
-via a pseudo-terminal (task thinks it's talking to a real terminal, so colors appear
-exactly as they would in normal use).
-The right panel (toggle with `l`) shows `task colors legend` — every color attribute
-in the theme, rendered in its own color, with its name. Navigate the legend with
-arrow keys, press `Enter` to edit that attribute.
+A task can match many color rules at once: it is due today, tagged `+next`, in a project, active.
+`rule.precedence.color` decides which one shows. Taskwarrior 2.6 turns each name in the list into
+`color.<name>` and takes the exact key if there is one, else every key starting with it (`tag.` is all
+`color.tag.*`). The **first name wins**: with `rule.color.merge` on (the default), the rules below it
+are blended in underneath (a higher rule's fg and bg replace a lower one's, bold and underline add
+up); with it off, only the top match shows.
 
-The header shows the current report and `rule.precedence.color` for the selected theme.
-The legend panel requires a terminal at least ~103 columns wide.
+The colors panel shows this directly:
+
+- **precedence: the first match wins**: the rules in order, numbered; a name like `tag.` lists every
+  color it covers. A name that matches nothing says so, and a color under it that Taskwarrior never
+  applies to tasks (such as `color.pri.*`; priority colors are `color.uda.priority.*`) is marked
+  `✗ not a rule`.
+- **not in precedence: no effect**: task colors that are defined but colour nothing, because no name in
+  the list reaches them. `Shift-↑` on one adds it at the bottom of the list.
+- **reports and interface**: header, label, calendar, history… colors. They aren't rules and have no rank.
+
+Shift-↑/↓ moves the whole rule the cursor is on; the header's `rule.precedence.color=` and the preview
+follow at once. Changes are kept per theme while you browse; `w` writes, `u` undoes, and quitting
+asks about any that are unsaved.
 
 ## Color editor
 
-Press `l` to open the legend panel, `Tab` to move focus to it, then navigate with
-`↑`/`↓` to the attribute you want to change. Press `Enter` to open the picker:
+In the colors panel, move to a color and press `Enter`:
 
 - The picker shows a scrollable 256-color swatch (from `task colors`)
-- Two input fields: `fg` and `bg` — `Tab` switches between them
+- Two input fields: `fg` and `bg`; `Tab` switches between them
 - Type a color value (e.g. `bold white`, `color203`, `bright blue`)
 - `↑`/`↓` scroll the swatch for reference
-- `Enter` writes the value directly to the theme file
-- `Esc` cancels
+- `Enter` writes the value to the theme file; `Esc` cancels
 
-The edit is written immediately to the theme file. The preview and legend refresh
-automatically to show the result. Only themes in writable locations (e.g.
-`~/.task/themes/`) can be edited; system themes are read-only.
+**System themes are read-only.** The first write to one (a color or a precedence) copies it to
+`~/.task/themes/` first, which then takes its place in the list (and in `themes.rc`, if it was the
+applied theme).
 
 ## themes.rc
 
@@ -203,7 +239,8 @@ Themes are discovered in this order (first match wins for duplicate names):
 
 ## Project status
 
-v0.3.0 — theme browser, color editor, and per-report switcher are all stable.
+0.7.0: header panel, light/dark UI, the colors panel sorted by precedence with live reordering,
+report switching, clog in the preview.
 
 ## Further reading
 
@@ -216,6 +253,6 @@ v0.3.0 — theme browser, color editor, and per-report switcher are all stable.
 
 - License: MIT
 - Language: Python 3
-- Requires: Taskwarrior 2.6.0+, Python 3.6+
+- Requires: Taskwarrior 2.6.x, Python 3.6+
 - Platforms: Linux
-- Version: 0.3.0
+- Version: 0.7.0

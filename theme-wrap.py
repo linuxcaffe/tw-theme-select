@@ -119,7 +119,7 @@ def get_report_themes():
     result = {}
     try:
         for line in THEMES_RC.read_text().splitlines():
-            m = re.match(r'^\s*report\.(\w+)\.theme\s*=\s*(\S+)', line)
+            m = re.match(r'^\s*report\.([^\s.=]+)\.theme\s*=\s*(\S+)', line)
             if m:
                 result[m.group(1)] = m.group(2)
     except Exception:
@@ -206,6 +206,13 @@ def _find_configured_report(report_themes):
     return None
 
 
+def _state_file(session):
+    """Where pre keeps the original themes.rc for post: the user's temp dir (Termux has no /tmp)."""
+    import tempfile
+    base = os.environ.get('XDG_RUNTIME_DIR') or tempfile.gettempdir()
+    return Path(base) / f'tw-theme-wrap-{os.getuid()}-{session}.state'
+
+
 def run_pre():
     """Pre-exec phase: patch themes.rc for the requested report."""
     session = os.environ.get('TW_PRE_EXEC_SESSION', 'default')
@@ -222,9 +229,15 @@ def run_pre():
     if not theme_path:
         sys.exit(0)
 
-    original = patch_themes_rc(theme_path)
-    if original is not None:
-        Path(f'/tmp/tw-theme-wrap-{session}.state').write_text(original)
+    try:
+        state = _state_file(session)
+        original = THEMES_RC.read_text()
+        state.write_text(original)          # saved before the patch, so post can always restore
+        if patch_themes_rc(theme_path) is None:
+            state.unlink()                  # already the right theme: nothing to restore
+    except Exception as e:
+        # a theme is cosmetic: never let it stop the task command (tw aborts on non-zero)
+        print(f"theme-switch: {e}", file=sys.stderr)
 
     sys.exit(0)
 
@@ -232,7 +245,7 @@ def run_pre():
 def run_post():
     """Post-exec phase: restore themes.rc from saved state."""
     session    = os.environ.get('TW_PRE_EXEC_SESSION', 'default')
-    state_file = Path(f'/tmp/tw-theme-wrap-{session}.state')
+    state_file = _state_file(session)
 
     if state_file.exists():
         try:

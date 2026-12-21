@@ -94,9 +94,10 @@ import select
 import fcntl
 import termios
 import struct
+import locale
 from pathlib import Path
 
-VERSION = "0.6.3"
+VERSION = "0.7.0"
 
 THEME_SEARCH_PATHS = [
     Path.home() / '.task' / 'themes',
@@ -115,49 +116,127 @@ def rc_path(path):
     except ValueError:
         return str(path)
 
-LEFT_W   = 27   # theme-list panel width
-PREC_W   = 22   # precedence panel width (2-char prefix + up to 20-char name)
+LEFT_W   = 26   # theme-list panel width
+LEGEND_W = 44   # colors panel width, at most; it narrows to 32 before it hides
+NAME_W   = 20   # colors panel: name column (without the "color." prefix)
+MIN_PREVIEW_W = 36
 
-# Static curses color pair indices
-CP_HEADER   = 1
-CP_STATUS   = 2
-CP_SELECTED = 3
-CP_ACTIVE   = 4
-CP_GRABBED  = 5   # precedence item grabbed for moving (black on yellow)
+USER_THEMES = Path.home() / '.task' / 'themes'
+TW_CLOG     = Path.home() / '.task' / 'scripts' / 'tw-clog'
+
+# Static curses color pairs (re-initialised when the UI flips light/dark)
+CP_BASE      = 1    # panel text
+CP_DIM       = 2    # secondary text
+CP_LINE      = 3    # panel borders
+CP_TITLE     = 4    # panel titles
+CP_TITLE_ON  = 5    # title of the focused panel
+CP_HEADER    = 6    # header band
+CP_HDR_DIM   = 7    # header band, secondary
+CP_HDR_HL    = 8    # header band, highlighted token
+CP_HDR_WARN  = 9    # header band, unsaved changes
+CP_SELECTED  = 10   # cursor row
+CP_ACTIVE    = 11   # applied theme
+CP_WARN      = 12   # warnings in panels
+CP_STATUS    = 13   # status bar
+CP_GRABBED   = 14   # a precedence group just moved
 
 # ANSI-rendered color pairs are allocated dynamically from here
-_ANSI_BASE  = 10
+_ANSI_BASE  = 20
 _ansi_pairs = {}      # (fg, bg) → pair_number
 _ansi_next  = [_ANSI_BASE]
 
 _ANSI_RE = re.compile(r'\x1b\[([0-9;]*)m')
 _OSC_RE  = re.compile(r'\x1b\].*?(?:\x1b\\|\x07)', re.DOTALL)   # title bars etc.
 
-_preview_cache = {}   # (str(theme_path), report, width) → [lines]
+_preview_cache = {}   # (str(theme_path), report, width, …) → [lines]
 
 
+# ── Colors: the UI follows the selected theme, light or dark ───────────────────
 
-# ── Colors ─────────────────────────────────────────────────────────────────────
+# 256-color palettes. 'term' (a theme whose name says neither) keeps the
+# terminal's own foreground and background.
+_PALETTES_256 = {
+    'dark':  dict(fg=252, bg=16,  dim=245, line=240, title=110, hdr_fg=254, hdr_bg=236,
+                  hl_fg=16, hl_bg=110, warn=214, sel_fg=16, sel_bg=110, act=114,
+                  st_fg=16, st_bg=108, grab_fg=16, grab_bg=220),
+    'light': dict(fg=235, bg=231, dim=242, line=249, title=25,  hdr_fg=235, hdr_bg=254,
+                  hl_fg=231, hl_bg=25, warn=166, sel_fg=231, sel_bg=25, act=28,
+                  st_fg=235, st_bg=151, grab_fg=16, grab_bg=220),
+    'term':  dict(fg=-1, bg=-1, dim=245, line=243, title=110, hdr_fg=254, hdr_bg=238,
+                  hl_fg=16, hl_bg=110, warn=214, sel_fg=16, sel_bg=110, act=114,
+                  st_fg=16, st_bg=108, grab_fg=16, grab_bg=220),
+}
+_PALETTES_8 = {
+    'dark':  dict(fg=7, bg=0, dim=7, line=7, title=6, hdr_fg=7, hdr_bg=4, hl_fg=0, hl_bg=6,
+                  warn=3, sel_fg=0, sel_bg=6, act=2, st_fg=0, st_bg=2, grab_fg=0, grab_bg=3),
+    'light': dict(fg=0, bg=7, dim=0, line=0, title=4, hdr_fg=7, hdr_bg=4, hl_fg=0, hl_bg=6,
+                  warn=1, sel_fg=7, sel_bg=4, act=2, st_fg=0, st_bg=2, grab_fg=0, grab_bg=3),
+    'term':  dict(fg=-1, bg=-1, dim=-1, line=-1, title=6, hdr_fg=7, hdr_bg=4, hl_fg=0, hl_bg=6,
+                  warn=3, sel_fg=0, sel_bg=6, act=2, st_fg=0, st_bg=2, grab_fg=0, grab_bg=3),
+}
+UI = dict(_PALETTES_256['term'], mode='term')
 
-def init_colors():
-    curses.start_color()
-    curses.use_default_colors()
-    curses.init_pair(CP_HEADER,   curses.COLOR_WHITE,  curses.COLOR_BLUE)
-    curses.init_pair(CP_STATUS,   curses.COLOR_BLACK,  curses.COLOR_GREEN)
-    curses.init_pair(CP_SELECTED, curses.COLOR_BLACK,  curses.COLOR_CYAN)
-    curses.init_pair(CP_ACTIVE,   curses.COLOR_GREEN,  -1)
-    curses.init_pair(CP_GRABBED,  curses.COLOR_BLACK,  curses.COLOR_YELLOW)
+
+def ui_mode_for(theme_path):
+    """'light' or 'dark' as the theme's name says, else 'term' (the terminal's own colors)."""
+    stem = theme_path.stem.lower() if theme_path else ''
+    if 'light' in stem:
+        return 'light'
+    if 'dark' in stem:
+        return 'dark'
+    return 'term'
+
+
+def init_colors(mode='term'):
+    """(Re)initialise the static pairs for mode; ANSI pairs resolve against UI as they're made."""
+    if not getattr(init_colors, 'started', False):
+        curses.start_color()
+        curses.use_default_colors()
+        init_colors.started = True
+    palettes = _PALETTES_256 if curses.COLORS >= 256 else _PALETTES_8
+    UI.clear()
+    UI.update(palettes[mode], mode=mode)
+    p = UI
+    for pair, fg, bg in (
+        (CP_BASE,     p['fg'],      p['bg']),
+        (CP_DIM,      p['dim'],     p['bg']),
+        (CP_LINE,     p['line'],    p['bg']),
+        (CP_TITLE,    p['title'],   p['bg']),
+        (CP_TITLE_ON, p['sel_fg'],  p['sel_bg']),
+        (CP_HEADER,   p['hdr_fg'],  p['hdr_bg']),
+        (CP_HDR_DIM,  p['dim'],     p['hdr_bg']),
+        (CP_HDR_HL,   p['hl_fg'],   p['hl_bg']),
+        (CP_HDR_WARN, p['warn'],    p['hdr_bg']),
+        (CP_SELECTED, p['sel_fg'],  p['sel_bg']),
+        (CP_ACTIVE,   p['act'],     p['bg']),
+        (CP_WARN,     p['warn'],    p['bg']),
+        (CP_STATUS,   p['st_fg'],   p['st_bg']),
+        (CP_GRABBED,  p['grab_fg'], p['grab_bg']),
+    ):
+        try:
+            curses.init_pair(pair, fg, bg)
+        except curses.error:
+            pass
 
 
 def _ansi_pair(fg, bg):
+    """Pair for an ANSI fg/bg; 'default' (-1) means the UI's own fg/bg, so light themes read right."""
+    if fg == -1:
+        fg = UI['fg']
+    if bg == -1:
+        bg = UI['bg']
+    if (fg, bg) == (UI['fg'], UI['bg']):
+        return CP_BASE
     key = (fg, bg)
     if key not in _ansi_pairs:
         n = _ansi_next[0]
-        _ansi_next[0] += 1
+        if n >= curses.COLOR_PAIRS:
+            return CP_BASE
         try:
             curses.init_pair(n, fg, bg)
         except curses.error:
-            return 0
+            return CP_BASE
+        _ansi_next[0] += 1
         _ansi_pairs[key] = n
     return _ansi_pairs[key]
 
@@ -252,14 +331,17 @@ def get_valid_reports():
     """Return set of recognized task report names."""
     try:
         result = subprocess.run(
-            ['task', '_show'], capture_output=True, text=True, timeout=5
+            ['task', 'rc.hooks=off', '_show'], capture_output=True, text=True, timeout=5
         )
         reports = set()
         for line in result.stdout.splitlines():
             m = re.match(r'^report\.([^.]+)\.', line)
             if m:
                 reports.add(m.group(1))
-        return reports
+        # calendar, ghistory.monthly… aren't report.* but take a theme too
+        commands = subprocess.run(['task', 'rc.hooks=off', '_commands'],
+                                  capture_output=True, text=True, timeout=5).stdout.split()
+        return reports | {c for c in commands if not c.startswith('_')}
     except Exception:
         return set()
 
@@ -464,13 +546,16 @@ def _clean_pty(text):
     return text.replace('\r\n', '\n').replace('\r', '')
 
 
-def get_preview(taskrc, theme_path, report, cols, prec_override=None):
+def get_preview(taskrc, theme_path, report, cols, rows=40, prec_override=None,
+                clog=False, is_report=True):
     """Return list of output lines for the given theme/report (cached).
 
-    prec_override: if set, passed as rc.rule.precedence.color= to the task
-    subprocess so the live reorder is reflected without writing to the file.
+    prec_override: if set, passed as rc.rule.precedence.color= so a reorder shows
+    without writing the file. clog: run the output through tw-clog, as tw would.
+    is_report: a report takes limit:page (task sizes it to the pty); a view like
+    calendar takes no filter.
     """
-    key = (str(theme_path), report, cols, prec_override or '')
+    key = (str(theme_path), report, cols, rows, prec_override or '', clog)
     if key in _preview_cache:
         return _preview_cache[key]
 
@@ -479,14 +564,25 @@ def get_preview(taskrc, theme_path, report, cols, prec_override=None):
         env = os.environ.copy()
         env['TASKRC'] = tmp_rc
         env['TERM']   = 'xterm-256color'
-        rows = 40
         cmd = ['task']
         if prec_override:
             cmd.append(f'rc.rule.precedence.color={prec_override}')
-        cmd += [f'rc.defaultwidth={cols}', 'rc.color=on',
-                'rc.hooks=off', 'rc.verbose=label,blank', f'rc.limit=18', report]
-        raw = _run_in_pty(cmd, env=env, cols=cols, rows=rows)
-        lines = _clean_pty(raw).splitlines()
+        cmd += [f'rc.defaultwidth={cols}', 'rc.color=on', 'rc.hooks=off',
+                'rc.verbose=label,blank']
+        if is_report:
+            cmd.append('limit:page')
+        cmd.append(report)
+        raw = _run_in_pty(cmd, env=env, cols=cols, rows=max(5, rows))
+        text = _clean_pty(raw)
+        if clog and tw_clog_available():
+            import json
+            cenv = dict(os.environ, TW_REPORT=report, TW_TASK_ARGS=json.dumps([report]))
+            try:
+                text = subprocess.run([str(TW_CLOG)], input=text, capture_output=True,
+                                      text=True, env=cenv, timeout=5).stdout or text
+            except Exception:
+                pass
+        lines = text.splitlines()
     except Exception as e:
         lines = [f'Error: {e}']
     finally:
@@ -510,6 +606,19 @@ def _resolve_theme_stem(stem):
     return None
 
 
+def get_report_themes(themes_rc):
+    """{report: theme stem} from the report.<name>.theme= lines of themes.rc."""
+    result = {}
+    try:
+        for line in themes_rc.read_text().splitlines():
+            m = re.match(r'^\s*report\.([^\s.=]+)\.theme\s*=\s*(\S+)', line)
+            if m:
+                result[m.group(1)] = m.group(2)
+    except Exception:
+        pass
+    return result
+
+
 def get_report_theme_path(themes_rc, report):
     """Return Path of the theme configured for report, or None."""
     try:
@@ -531,7 +640,7 @@ def set_report_theme(themes_rc, report, theme_path):
     stem = theme_path.stem
     new_line = f'report.{report}.theme={stem}\n'
     key_re        = re.compile(rf'^\s*#?\s*report\.{re.escape(report)}\.theme\s*=', re.IGNORECASE)
-    any_report_re = re.compile(r'^\s*#?\s*report\.\w+\.theme\s*=')
+    any_report_re = re.compile(r'^\s*#?\s*report\.[^\s.=]+\.theme\s*=')
     include_re    = re.compile(r'^\s*#?\s*include\s+\S+\.theme')
 
     try:
@@ -601,24 +710,11 @@ def apply_theme(themes_rc, theme_path, all_themes):
     themes_rc.write_text(''.join(preamble + include_lines))
 
 
-# ── Drawing ────────────────────────────────────────────────────────────────────
-
-LEGEND_W = 52   # color legend panel width
-
 
 # ── Color picker helpers ───────────────────────────────────────────────────────
 
 def _strip_ansi(text):
     return re.sub(r'\x1b\[[0-9;]*[mK]', '', text)
-
-
-def _parse_legend_line(ansi_line):
-    """Extract (color_name, current_value) from a task colors legend line."""
-    text = _strip_ansi(ansi_line).strip()
-    m = re.match(r'^(color\.\S+)\s*(.*?)\s*$', text)
-    if m:
-        return m.group(1), m.group(2).strip()
-    return None, None
 
 
 def _parse_color_value(value):
@@ -718,6 +814,7 @@ def color_picker_popup(stdscr, taskrc, theme_path, color_name, current_value):
 
     win = curses.newwin(pop_h, pop_w, pop_y, pop_x)
     win.keypad(True)
+    win.bkgd(' ', curses.color_pair(CP_BASE))
 
     while True:
         win.erase()
@@ -799,556 +896,771 @@ def color_picker_popup(stdscr, taskrc, theme_path, color_name, current_value):
                 bg_input += chr(key)
 
 
-def _panel_layout(w, show_prec, show_legend):
-    """Return (use_prec, use_legend, right_x, preview_w, prec_x, legend_x) for width w."""
-    right_x   = LEFT_W + 1
-    min_core  = LEFT_W + 2 + 20   # list + divider + min preview
+# ── Colors model: the legend, grouped by rule.precedence.color ─────────────────
+#
+# How Taskwarrior 2.6 colors a task (src/rules.cpp): every color.* key is a
+# candidate; each name in rule.precedence.color becomes "color.<name>" and picks
+# up the exact key if there is one, else every key that starts with it (so "tag."
+# is all color.tag.*). Rules are applied from the bottom of that list up, so the
+# first name wins: with rule.color.merge on, the lower ones blend in underneath
+# (fg/bg replaced, bold/underline/inverse added); off, the top match alone shows.
+# Only the names below color a task at all; anything else in the list does nothing.
 
-    use_prec   = show_prec   and w >= min_core + 2 + PREC_W
-    min_w_leg  = min_core + (2 + PREC_W if use_prec else 0) + 2 + LEGEND_W
-    use_legend = show_legend and w >= min_w_leg
-
-    if use_prec and use_legend:
-        legend_x  = w - LEGEND_W
-        prec_x    = legend_x - 1 - PREC_W
-        preview_w = max(1, prec_x - 1 - right_x)
-    elif use_prec:
-        prec_x    = w - PREC_W
-        legend_x  = None
-        preview_w = max(1, prec_x - 1 - right_x)
-    elif use_legend:
-        legend_x  = w - LEGEND_W
-        prec_x    = None
-        preview_w = max(1, legend_x - 1 - right_x)
-    else:
-        prec_x = legend_x = None
-        preview_w = max(1, w - right_x)
-
-    return use_prec, use_legend, right_x, preview_w, prec_x, legend_x
+RULE_EXACT = {'color.' + n for n in (
+    'blocked', 'blocking', 'tagged', 'active', 'scheduled', 'until', 'project.none',
+    'tag.none', 'due', 'due.today', 'overdue', 'recurring', 'completed', 'deleted')}
+RULE_FAMILIES = ('color.tag.', 'color.project.', 'color.keyword.', 'color.uda.')
 
 
-def draw(stdscr, themes, cursor, scroll, active_theme, preview_lines, report, message,
-         configure_mode=False, for_report=None,
-         show_legend=False, legend_lines=None, legend_scroll=0,
-         legend_focus=False, legend_cursor=0, rule_prec='',
-         show_prec=False, prec_items=None, prec_cursor=0,
-         prec_focus=False, prec_grabbed=False, prec_scroll=0):
-    h, w = stdscr.getmaxyx()
-    stdscr.erase()
+def is_rule_color(name):
+    """True if Taskwarrior 2.6 colors tasks with this color.* key (when it's in precedence)."""
+    return name in RULE_EXACT or name.startswith(RULE_FAMILIES)
 
-    HDR_ROWS = 2
-    list_h   = h - HDR_ROWS - 1
 
-    use_prec, use_legend, right_x, preview_w, prec_x, legend_x = \
-        _panel_layout(w, show_prec, show_legend)
+def get_color_entries(taskrc, theme_path):
+    """{color.name: (ansi_prefix, value)} from 'task colors legend' (cached)."""
+    key = ('entries', str(theme_path))
+    if key in _preview_cache:
+        return _preview_cache[key]
+    entries, cur = {}, None
+    for line in get_color_legend(taskrc, theme_path, 120):
+        text = _strip_ansi(line)
+        m = re.match(r'^(color\.\S+)\s*(.*?)\s*$', text)
+        if m:
+            cur = m.group(1)
+            prefix = re.match(r'^((?:\x1b\[[0-9;]*m)*)', line).group(1)
+            entries[cur] = [prefix, m.group(2)]
+        elif cur and text.strip():
+            # task wraps the definition column: "rgb341 on" / "gray3"
+            entries[cur][1] = (entries[cur][1] + ' ' + text.strip()).strip()
+    entries = {k: tuple(v) for k, v in entries.items()}
+    _preview_cache[key] = entries
+    return entries
 
-    div1_x = LEFT_W
 
-    # ── Header row 0 ───────────────────────────────────────────────────────────
-    if configure_mode:
-        hdr_l = f"  theme-select v{VERSION}  [for: {for_report}]"
-    else:
-        hdr_l = f"  theme-select v{VERSION}  [{report}]"
-    hdr_r = f"  {cursor + 1}/{len(themes)}  "
+def get_color_merge(taskrc, theme_path):
+    """rule.color.merge as the theme leaves it (True/False)."""
+    key = ('merge', str(theme_path))
+    if key in _preview_cache:
+        return _preview_cache[key]
+    val = True
+    tmp_rc = _make_preview_rc(taskrc, theme_path)
     try:
-        stdscr.addstr(0, 0, hdr_l[:w - 1], curses.color_pair(CP_HEADER))
-        if len(hdr_r) < w:
-            stdscr.addstr(0, w - len(hdr_r), hdr_r, curses.color_pair(CP_HEADER))
+        env = dict(os.environ, TASKRC=tmp_rc)
+        out = subprocess.run(['task', 'rc.hooks=off', '_get', 'rc.rule.color.merge'],
+                             capture_output=True, text=True, env=env, timeout=5).stdout.strip()
+        val = out.lower() not in ('0', 'no', 'off', 'false')
+    except Exception:
+        pass
+    finally:
+        try:
+            os.unlink(tmp_rc)
+        except Exception:
+            pass
+    _preview_cache[key] = val
+    return val
+
+
+def build_color_rows(entries, tokens):
+    """Rows for the colors panel.
+
+    ('section', None, title, False)          a heading, not selectable
+    ('member', group, name, first)           a color in precedence group <group>
+    ('empty', group, token, True)            a precedence name that matches no color
+    ('unranked', None, name, True)           a task color not in precedence: no effect
+    ('other', None, name, True)              report and interface colors (not rules)
+    """
+    names = sorted(entries)
+    rows, covered = [('section', None, 'precedence: the first match wins', False)], set()
+    for gi, tok in enumerate(tokens):
+        full = 'color.' + tok
+        members = [full] if full in entries else [n for n in names if n.startswith(full)]
+        if not members:
+            rows.append(('empty', gi, tok, True))
+        for k, n in enumerate(members):
+            rows.append(('member', gi, n, k == 0))
+            covered.add(n)
+    unranked = [n for n in names if n not in covered and is_rule_color(n)]
+    others   = [n for n in names if n not in covered and not is_rule_color(n)]
+    if unranked:
+        rows.append(('section', None, 'not in precedence: no effect', False))
+        rows += [('unranked', None, n, True) for n in unranked]
+    if others:
+        rows.append(('section', None, 'reports and interface', False))
+        rows += [('other', None, n, True) for n in others]
+    return rows
+
+
+def tw_clog_available():
+    return TW_CLOG.exists() and os.access(TW_CLOG, os.X_OK)
+
+
+def get_report_names():
+    """(report names, colored built-in views that take no filter), for [ and ]."""
+    reports = set()
+    commands = set()
+    try:
+        out = subprocess.run(['task', 'rc.hooks=off', '_show'],
+                             capture_output=True, text=True, timeout=5).stdout
+        reports = {m.group(1) for m in re.finditer(r'^report\.([^.\s]+)\.columns=', out, re.M)}
+        commands = set(subprocess.run(['task', 'rc.hooks=off', '_commands'],
+                                      capture_output=True, text=True, timeout=5).stdout.split())
+    except Exception:
+        pass
+    views = [v for v in ('calendar', 'summary', 'projects', 'tags', 'ghistory.monthly',
+                         'history.monthly', 'burndown.daily', 'timesheet') if v in commands]
+    return sorted(reports), views
+
+
+# ── Small drawing helpers ──────────────────────────────────────────────────────
+
+def put(win, y, x, text, attr=None, max_w=None):
+    """addstr that never raises, clipped to max_w; default attr = panel text."""
+    if attr is None:
+        attr = curses.color_pair(CP_BASE)
+    if max_w is not None:
+        text = text[:max(0, max_w)]
+    if not text:
+        return
+    try:
+        win.addstr(y, x, text, attr)
     except curses.error:
         pass
 
-    # ── Header row 1: rule.precedence.color ────────────────────────────────────
-    prec_hdr = f"  rule.precedence.color={rule_prec}" if rule_prec else \
-               "  rule.precedence.color=(loading...)"
-    try:
-        stdscr.addstr(1, 0, prec_hdr[:w - 1].ljust(w - 1), curses.color_pair(CP_HEADER))
-    except curses.error:
-        pass
 
-    # ── Left panel: theme list ─────────────────────────────────────────────────
-    for i, path in enumerate(themes):
-        if i < scroll or i >= scroll + list_h:
-            continue
-        row = HDR_ROWS + (i - scroll)
-        selected  = (i == cursor)
-        is_active = bool(active_theme and path.resolve() == active_theme.resolve())
-
-        arrow  = '>' if selected else ' '
-        marker = ' *' if is_active else '  '
-        label  = f" {arrow} {path.stem}{marker}"[:LEFT_W].ljust(LEFT_W)
-
-        if selected:
-            attr = curses.color_pair(CP_SELECTED) | curses.A_BOLD
-        elif is_active:
-            attr = curses.color_pair(CP_ACTIVE) | curses.A_BOLD
-        else:
-            attr = 0
-        try:
-            stdscr.addstr(row, 0, label, attr)
-        except curses.error:
-            pass
-
-    # ── Divider 1 (list | preview) ─────────────────────────────────────────────
-    for row in range(HDR_ROWS, h - 1):
-        try:
-            stdscr.addch(row, div1_x, curses.ACS_VLINE)
-        except curses.error:
-            pass
-
-    # ── Middle panel: colored report preview ───────────────────────────────────
-    for i, line in enumerate(preview_lines):
-        row = HDR_ROWS + i
-        if row >= h - 1:
+def put_segments(win, y, x, segments, max_w):
+    """Write [(text, attr)] left to right, clipped to max_w columns."""
+    col = x
+    for text, attr in segments:
+        room = x + max_w - col
+        if room <= 0:
             break
-        addstr_ansi(stdscr, row, right_x, line, preview_w - 1)
+        put(win, y, col, text, attr, room)
+        col += min(len(text), room)
+    return col
 
-    # ── Precedence panel ───────────────────────────────────────────────────────
-    if use_prec and prec_x is not None:
-        div_prec = prec_x - 1
-        for row in range(HDR_ROWS, h - 1):
-            try:
-                stdscr.addch(row, div_prec, curses.ACS_VLINE)
-            except curses.error:
-                pass
-        items = prec_items or []
-        for i in range(list_h):
-            src_i = i + prec_scroll
-            if src_i >= len(items):
-                break
-            row   = HDR_ROWS + i
-            is_sel     = prec_focus and (i == prec_cursor)
-            is_grab    = is_sel and prec_grabbed
-            if is_grab:
-                attr = curses.color_pair(CP_GRABBED) | curses.A_BOLD
-                pfx  = '* '
-            elif is_sel:
-                attr = curses.color_pair(CP_SELECTED) | curses.A_BOLD
-                pfx  = '> '
-            else:
-                attr = 0
-                pfx  = '  '
-            label = (pfx + items[src_i])[:PREC_W].ljust(PREC_W)
-            try:
-                stdscr.addstr(row, prec_x, label, attr)
-            except curses.error:
-                pass
 
-    # ── Legend panel ───────────────────────────────────────────────────────────
-    if use_legend and legend_x is not None:
-        div_leg = legend_x - 1
-        for row in range(HDR_ROWS, h - 1):
-            try:
-                stdscr.addch(row, div_leg, curses.ACS_VLINE)
-            except curses.error:
-                pass
-        lines = legend_lines or []
-        for i in range(list_h):
-            src_i = i + legend_scroll
-            if src_i >= len(lines):
-                break
-            row = HDR_ROWS + i
-            is_cur   = legend_focus and (i == legend_cursor)
-            ind_ch   = ord('>') if is_cur else ord(' ')
-            ind_attr = curses.color_pair(CP_SELECTED) | curses.A_BOLD if is_cur else 0
-            try:
-                stdscr.addch(row, legend_x, ind_ch, ind_attr)
-            except curses.error:
-                pass
-            addstr_ansi(stdscr, row, legend_x + 1, lines[src_i], LEGEND_W - 2)
-
-    # ── Status bar ─────────────────────────────────────────────────────────────
-    if prec_focus and use_prec:
-        if prec_grabbed:
-            panel_hint = "p hide  ↑↓ move-item  Enter save  Esc cancel"
-        else:
-            panel_hint = "p hide  Tab next-panel  ↑↓ navigate  Enter grab"
-    elif legend_focus and use_legend:
-        panel_hint = "l hide  Tab next-panel  ↑↓ navigate  Enter edit-color"
-    elif use_prec or use_legend:
-        panel_hint = ("p focus" if use_prec else "") + \
-                     ("  " if use_prec and use_legend else "") + \
-                     ("l focus" if use_legend else "")
-    else:
-        panel_hint = "p precedence  l legend"
-
-    if configure_mode:
-        default_bar = f"  jk themes   Space set-{for_report}-theme   e edit   r refresh   {panel_hint}   q quit"
-    else:
-        default_bar = f"  jk themes   Space apply   e edit   r refresh   {panel_hint}   q quit"
-    bar = message or default_bar
-    try:
-        stdscr.addstr(h - 1, 0, bar[:w - 1].ljust(w - 1), curses.color_pair(CP_STATUS))
-    except curses.error:
-        pass
-
-    stdscr.refresh()
+def wrap_segments(segments, width, indent=0):
+    """Lay [(text, attr)] out over lines of width, breaking only between segments;
+    continuation lines start indent columns in."""
+    lines, cur, used = [], [], 0
+    for text, attr in segments:
+        if used + len(text) > width and cur:
+            lines.append(cur)
+            cur, used = [(' ' * indent, attr)], indent
+            text = text.lstrip()
+        cur.append((text, attr))
+        used += len(text)
+    if cur:
+        lines.append(cur)
+    return lines
 
 
 # ── Vim-style command prompt ───────────────────────────────────────────────────
 
-def _read_command(stdscr, h, w):
-    """Show a ':' prompt on the status bar, read a command, return it or None.
-
-    Returns the typed string (stripped) on Enter, or None on Esc / empty Enter.
-    Handles backspace; display truncates to fit the bar.
-    """
+def _read_command(stdscr, h, w, prompt_text=':', initial=''):
+    """Read a line on the status bar; return it stripped, or None on Esc / empty Enter."""
     curses.curs_set(1)
-    buf = ''
-    while True:
-        prompt = ':' + buf
-        bar = prompt[:w - 1].ljust(w - 1)
+    buf = initial
+    try:
+        while True:
+            prompt = prompt_text + buf
+            put(stdscr, h - 1, 0, prompt[:w - 1].ljust(w - 1), curses.color_pair(CP_STATUS))
+            try:
+                stdscr.move(h - 1, min(len(prompt), w - 2))
+            except curses.error:
+                pass
+            stdscr.refresh()
+            key = stdscr.getch()
+            if key == 27:
+                return None
+            elif key in (10, 13):
+                return buf.strip() or None
+            elif key in (curses.KEY_BACKSPACE, 127, 8):
+                buf = buf[:-1]
+            elif 32 <= key < 127:
+                buf += chr(key)
+    finally:
+        curses.curs_set(0)
+
+
+# ── The app ────────────────────────────────────────────────────────────────────
+
+KEY_SHIFT_UP   = {curses.KEY_SR, ord('K')}
+KEY_SHIFT_DOWN = {curses.KEY_SF, ord('J')}
+
+
+class App:
+    def __init__(self, stdscr, themes, themes_rc, taskrc, report, for_report=None):
+        self.scr        = stdscr
+        self.themes     = themes
+        self.themes_rc  = themes_rc
+        self.taskrc     = taskrc
+        self.report     = report
+        self.for_report = for_report          # configure mode: Enter sets report.<name>.theme
+        self.reports, self.views = get_report_names()   # for [ and ]
+        self.focus      = 'themes'            # or 'colors'
+        self.show_colors = True
+        self.clog       = tw_clog_available()
+        self.pending    = {}                  # str(theme path) → [precedence tokens], unsaved
+        self.cursor     = 0
+        self.scroll     = 0
+        self.crow       = 1                   # colors panel cursor (row index)
+        self.cscroll    = 0
+        self.moved      = False               # the group under the cursor just moved
+        self.message    = ''
+        self.mode       = None
+        self.active     = self.get_active()
+        if self.active:
+            self.cursor = next((i for i, p in enumerate(themes)
+                                if p.resolve() == self.active.resolve()), 0)
+
+    # ── state ──────────────────────────────────────────────────────────────────
+
+    @property
+    def configure_mode(self):
+        return self.for_report is not None
+
+    def theme(self):
+        return self.themes[self.cursor]
+
+    def get_active(self):
+        if self.configure_mode:
+            return get_report_theme_path(self.themes_rc, self.for_report)
+        return get_active_theme(self.themes_rc, self.taskrc)
+
+    def is_active(self, path):
+        return bool(self.active and path.resolve() == self.active.resolve())
+
+    def saved_tokens(self, path=None):
+        prec = get_rule_precedence(self.taskrc, path or self.theme())
+        return [t.strip() for t in prec.split(',') if t.strip()]
+
+    def tokens(self):
+        return self.pending.get(str(self.theme()), self.saved_tokens())
+
+    def set_tokens(self, tokens):
+        key = str(self.theme())
+        if tokens == self.saved_tokens():
+            self.pending.pop(key, None)
+        else:
+            self.pending[key] = tokens
+
+    def entries(self):
+        return get_color_entries(self.taskrc, self.theme())
+
+    def rows(self):
+        return build_color_rows(self.entries(), self.tokens())
+
+    def prec_override(self):
+        toks = self.pending.get(str(self.theme()))
+        return ','.join(toks) if toks is not None else None
+
+    def clear_caches(self):
+        _preview_cache.clear()
+        _rule_prec_cache.clear()
+        _swatch_cache.clear()
+
+    # ── layout ─────────────────────────────────────────────────────────────────
+
+    def layout(self, h, w, header_h):
+        top     = header_h                    # panel title row
+        body_y  = top + 1
+        body_h  = max(1, h - body_y - 1)
+        col_w   = min(LEGEND_W, max(32, w - LEFT_W - 2 - 60))
+        fits    = w - LEFT_W - 2 - col_w >= MIN_PREVIEW_W
+        colors  = self.show_colors and fits
+        prev_x  = LEFT_W + 1
+        prev_w  = w - prev_x - (col_w + 1 if colors else 0)
+        col_x   = w - col_w if colors else None
+        return dict(top=top, body_y=body_y, body_h=body_h, prev_x=prev_x,
+                    prev_w=max(1, prev_w), colors=colors, col_x=col_x, col_w=col_w,
+                    fits=fits)
+
+    # ── header panel ───────────────────────────────────────────────────────────
+
+    def header_lines(self, w):
+        H, D, HL, WN = (curses.color_pair(c) for c in (CP_HEADER, CP_HDR_DIM, CP_HDR_HL, CP_HDR_WARN))
+        B = curses.A_BOLD
+        theme = self.theme()
+        lines = []
+
+        # 1: where you are
+        if self.configure_mode:
+            target = [(' setting the theme for ', D), (self.for_report, H | B)]
+        else:
+            target = [(' report ', D), (self.report, H | B)]
+        status = '● applied' if self.is_active(theme) else 'preview'
+        left = [(f' theme-select {VERSION} ', H | B), (' │', D)] + target + \
+               [('  │ theme ', D), (theme.stem, H | B), (f' {status}', D),
+                (f'  {self.cursor + 1}/{len(self.themes)}', D)]
+        merge = get_color_merge(self.taskrc, theme)
+        right = [(f'ui {UI["mode"]}', D),
+                 ('  merge ', D), ('on' if merge else 'off', H),
+                 ('  clog ', D), (('on' if self.clog else 'off') if tw_clog_available() else 'n/a', H), (' ', D)]
+        rlen = sum(len(t) for t, _ in right)
+        llen = sum(len(t) for t, _ in left)
+        lines.append(left + [(' ' * max(1, w - llen - rlen), H)] + right
+                     if llen + rlen < w else left)
+
+        # 2–3: rule.precedence.color, the selected group highlighted
+        toks = self.tokens()
+        rows = self.rows()
+        sel_group = None
+        if 0 <= self.crow < len(rows) and rows[self.crow][0] in ('member', 'empty'):
+            sel_group = rows[self.crow][1]
+        segs = [(' rule.precedence.color=', D)]
+        for i, t in enumerate(toks):
+            attr = (HL | B) if i == sel_group else H
+            segs.append((t, attr))
+            if i < len(toks) - 1:
+                segs.append((',', D))
+        if str(theme) in self.pending:
+            segs.append(('  ✱ unsaved: w write, u undo', WN | B))
+        lines += wrap_segments(segs, w - 1, indent=len(segs[0][0]))[:3]
+
+        # 4: the per-report themes, this report's first
+        rt = get_report_themes(self.themes_rc)
+        if rt:
+            segs = [(' report themes ', D)]
+            cur = self.for_report or self.report
+            for name in sorted(rt, key=lambda r: (r != cur, r)):
+                attr = (H | B) if name == cur else H
+                segs += [(f' {name}', attr), (f'={rt[name]}', D)]
+            lines.append(segs)
+        return lines
+
+    # ── drawing ────────────────────────────────────────────────────────────────
+
+    def apply_mode(self):
+        mode = ui_mode_for(self.theme())
+        if mode != self.mode:
+            init_colors(mode)
+            self.mode = mode
+            self.scr.bkgd(' ', curses.color_pair(CP_BASE))
+            self.scr.clear()
+
+    def draw(self):
+        scr = self.scr
+        h, w = scr.getmaxyx()
+        scr.erase()
+        hdr = self.header_lines(w)
+        L = self.layout(h, w, len(hdr))
+
+        # header band
+        for y, segs in enumerate(hdr):
+            put(scr, y, 0, ' ' * w, curses.color_pair(CP_HEADER))
+            put_segments(scr, y, 0, segs, w - 1)
+
+        # panel title row: ─ Themes ─┬─ Preview ─┬─ Colors ─
+        line = curses.color_pair(CP_LINE)
+        top = L['top']
+        divs = [LEFT_W] + ([L['col_x'] - 1] if L['colors'] else [])
+        put(scr, top, 0, '─' * (w - 1), line)
+        for x in divs:
+            put(scr, top, x, '┬', line)
+            for y in range(L['body_y'], h - 1):
+                put(scr, y, x, '│', line)
+
+        def title(x, text, focused):
+            attr = curses.color_pair(CP_TITLE_ON if focused else CP_TITLE) | curses.A_BOLD
+            put(scr, top, x + 1, f' {text} ', attr)
+
+        title(0, 'Themes', self.focus == 'themes')
+        clog = ' · clog' if self.clog and tw_clog_available() else ''
+        hidden = '' if L['colors'] or not self.show_colors else \
+            f' · colors need {LEFT_W + 2 + 32 + MIN_PREVIEW_W} columns'
+        title(L['prev_x'], f'Preview · {self.report}{clog}{hidden}', False)
+        if L['colors']:
+            title(L['col_x'], 'Colors by precedence', self.focus == 'colors')
+
+        self.draw_themes(L)
+        self.draw_preview(L)
+        if L['colors']:
+            self.draw_colors(L)
+        self.draw_status(h, w, L)
+        scr.refresh()
+
+    def draw_themes(self, L):
+        body_y, body_h = L['body_y'], L['body_h']
+        if self.cursor < self.scroll:
+            self.scroll = self.cursor
+        elif self.cursor >= self.scroll + body_h:
+            self.scroll = self.cursor - body_h + 1
+        for i in range(self.scroll, min(len(self.themes), self.scroll + body_h)):
+            path = self.themes[i]
+            y = body_y + i - self.scroll
+            mark = '●' if self.is_active(path) else ' '
+            dirty = '✱' if str(path) in self.pending else ' '
+            label = f' {mark}{dirty}{path.stem}'[:LEFT_W].ljust(LEFT_W)
+            if i == self.cursor:
+                attr = curses.color_pair(CP_SELECTED if self.focus == 'themes' else CP_TITLE) | curses.A_BOLD
+                if self.focus != 'themes':
+                    attr |= curses.A_REVERSE
+            elif self.is_active(path):
+                attr = curses.color_pair(CP_ACTIVE) | curses.A_BOLD
+            else:
+                attr = None
+            put(self.scr, y, 0, label, attr)
+
+    def preview_lines(self, L):
+        return get_preview(self.taskrc, self.theme(), self.report, L['prev_w'] - 1,
+                           rows=L['body_h'], prec_override=self.prec_override(),
+                           clog=self.clog, is_report=self.report not in self.views)
+
+    def draw_preview(self, L):
+        for i, line in enumerate(self.preview_lines(L)[:L['body_h']]):
+            addstr_ansi(self.scr, L['body_y'] + i, L['prev_x'], line, L['prev_w'] - 1)
+
+    def draw_colors(self, L):
+        scr, x0, W = self.scr, L['col_x'], L['col_w']
+        body_y, body_h = L['body_y'], L['body_h']
+        rows, entries = self.rows(), self.entries()
+        self.crow = min(max(self.crow, 0), len(rows) - 1)
+        if rows[self.crow][0] == 'section':
+            self.crow = self._next_row(rows, self.crow, +1)
+        if self.crow < self.cscroll + 1:
+            self.cscroll = max(0, self.crow - 1)     # keep a heading above the cursor in view
+        elif self.crow >= self.cscroll + body_h:
+            self.cscroll = self.crow - body_h + 1
+        cur = rows[self.crow]
+        sel_group = cur[1] if cur[0] in ('member', 'empty') else None
+        focused = self.focus == 'colors'
+        dim  = curses.color_pair(CP_DIM)
+        warn = curses.color_pair(CP_WARN)
+
+        for i in range(self.cscroll, min(len(rows), self.cscroll + body_h)):
+            row = rows[i]
+            y = body_y + i - self.cscroll
+            kind = row[0]
+            if kind == 'section':
+                text = f'── {row[2]} '
+                put(scr, y, x0, text.ljust(W, '─'), curses.color_pair(CP_TITLE) | curses.A_BOLD, W)
+                continue
+            # column 0: cursor / group marker
+            in_group = sel_group is not None and row[1] == sel_group
+            if i == self.crow:
+                put(scr, y, x0, '▶', curses.color_pair(CP_GRABBED if self.moved else CP_SELECTED)
+                    | curses.A_BOLD if focused else curses.color_pair(CP_TITLE))
+            elif in_group:
+                put(scr, y, x0, '┃', curses.color_pair(CP_GRABBED if self.moved else CP_TITLE))
+            # columns 1-3: rank
+            if kind in ('member', 'empty') and row[3]:
+                rattr = curses.color_pair(CP_TITLE) | curses.A_BOLD if in_group else dim
+                put(scr, y, x0 + 1, f'{row[1] + 1:>2}', rattr)
+            nx = x0 + 4
+            if kind == 'empty':
+                put(scr, y, nx, row[2].ljust(NAME_W)[:NAME_W], dim)
+                put(scr, y, nx + NAME_W + 1, 'matches no color', warn, W - NAME_W - 5)
+                continue
+            name = row[2]
+            prefix, value = entries.get(name, ('', ''))
+            short = name[len('color.'):]
+            if prefix and value:
+                addstr_ansi(scr, y, nx, prefix + short.ljust(NAME_W)[:NAME_W] + '\x1b[0m', NAME_W)
+            else:
+                put(scr, y, nx, short.ljust(NAME_W)[:NAME_W], dim)
+            vx, vw = nx + NAME_W + 1, W - NAME_W - 5
+            if kind == 'member' and not is_rule_color(name):
+                put(scr, y, vx, '✗ not a rule', warn, vw)
+            elif not value:
+                put(scr, y, vx, '–', dim, vw)
+            else:
+                put(scr, y, vx, value, dim, vw)
+
+    def draw_status(self, h, w, L):
+        if self.message:
+            bar = '  ' + self.message
+        elif self.focus == 'colors' and L['colors']:
+            bar = ('  ↑↓ colors  ⇧↑↓/J K move rank  x drop  Enter edit color  '
+                   'w write  u undo  Tab themes  q quit')
+        else:
+            act = f'set {self.for_report} theme' if self.configure_mode else 'apply'
+            bar = (f'  ↑↓ jk themes  Enter {act}  Tab colors  : report  [ ] next report  '
+                   f'l colors  c clog  e edit  r refresh  q quit')
+        put(self.scr, h - 1, 0, bar[:w - 1].ljust(w - 1), curses.color_pair(CP_STATUS))
+
+    # ── colors panel navigation and precedence moves ───────────────────────────
+
+    @staticmethod
+    def _next_row(rows, i, step):
+        j = i + step
+        while 0 <= j < len(rows):
+            if rows[j][0] != 'section':
+                return j
+            j += step
+        return i
+
+    def _goto(self, pred):
+        for i, r in enumerate(self.rows()):
+            if pred(r):
+                self.crow = i
+                return
+
+    def move_group(self, delta):
+        rows = self.rows()
+        row = rows[self.crow]
+        toks = list(self.tokens())
+        if row[0] in ('member', 'empty'):
+            gi, ni = row[1], row[1] + delta
+            if ni < 0:
+                self.message = f"{toks[gi]} is already first: it wins over every other rule"
+                return
+            if ni >= len(toks):
+                self.message = f"{toks[gi]} is already last; x drops it from precedence"
+                return
+            toks[gi], toks[ni] = toks[ni], toks[gi]
+            self.set_tokens(toks)
+            self._goto(lambda r: r[0] in ('member', 'empty') and r[1] == ni)
+            self.moved = True
+            self.message = f"{toks[ni]} now {ni + 1} of {len(toks)}" + \
+                           (f", above {toks[ni + 1]}" if ni + 1 < len(toks) else ', last')
+        elif row[0] == 'unranked' and delta < 0:
+            tok = row[2][len('color.'):]
+            toks.append(tok)
+            self.set_tokens(toks)
+            self._goto(lambda r: r[0] in ('member', 'empty') and r[1] == len(toks) - 1)
+            self.moved = True
+            self.message = f"added {tok} at the bottom of precedence: its color now applies"
+        elif row[0] == 'other':
+            self.message = f"{row[2]} colors reports and the interface, not tasks: it has no rank"
+        else:
+            self.message = "⇧↑ on a color not in precedence adds it at the bottom"
+
+    def drop_group(self):
+        row = self.rows()[self.crow]
+        if row[0] not in ('member', 'empty'):
+            self.message = "x drops a precedence name; this one isn't in the list"
+            return
+        toks = list(self.tokens())
+        tok = toks.pop(row[1])
+        self.set_tokens(toks)
+        if row[0] == 'member':
+            self._goto(lambda r: r[2] == row[2])
+        self.message = f"dropped {tok}: its colors no longer apply (u undo)"
+
+    # ── writes ─────────────────────────────────────────────────────────────────
+
+    def writable_theme(self):
+        """The selected theme as a file we can write: a system theme is copied to ~/.task/themes first."""
+        path = self.theme()
+        if os.access(path, os.W_OK):
+            return path, ''
+        dest = USER_THEMES / path.name
+        if dest.exists():
+            return None, f"Read-only: {path}; {rc_path(dest)} already exists"
+        import shutil
         try:
-            stdscr.addstr(h - 1, 0, bar, curses.color_pair(CP_STATUS))
-            stdscr.move(h - 1, min(len(prompt), w - 2))
-        except curses.error:
-            pass
-        stdscr.refresh()
+            USER_THEMES.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, dest)
+        except Exception as e:
+            return None, f"Read-only: {path}; copy failed: {e}"
+        was_active = get_active_theme(self.themes_rc, self.taskrc)
+        self.themes[self.cursor] = dest
+        if str(path) in self.pending:
+            self.pending[str(dest)] = self.pending.pop(str(path))
+        if was_active and was_active.resolve() == path.resolve():
+            apply_theme(self.themes_rc, dest, self.themes)
+        self.active = self.get_active()
+        return dest, f"copied to {rc_path(dest)} (system themes are read-only); "
 
-        key = stdscr.getch()
-        if key == 27:           # Esc — cancel
-            curses.curs_set(0)
-            return None
-        elif key in (10, 13):   # Enter — confirm
-            curses.curs_set(0)
-            return buf.strip() or None
-        elif key in (curses.KEY_BACKSPACE, 127, 8):
-            buf = buf[:-1]
-        elif 32 <= key < 127:
-            buf += chr(key)
+    def write_precedence(self):
+        """Write the pending precedence of the selected theme. Returns True if written."""
+        key = str(self.theme())
+        if key not in self.pending:
+            self.message = "precedence unchanged: nothing to write"
+            return False
+        dest, note = self.writable_theme()
+        if dest is None:
+            self.message = note
+            return False
+        toks = self.pending.pop(str(dest))
+        ok, msg = edit_theme_color(dest, 'rule.precedence.color', ','.join(toks))
+        if not ok:
+            self.pending[str(dest)] = toks
+        self.clear_caches()
+        self.message = note + msg
+        return ok
 
+    def edit_color(self):
+        row = self.rows()[self.crow]
+        if row[0] == 'empty' or row[0] == 'section':
+            return
+        name = row[2]
+        value = self.entries().get(name, ('', ''))[1]
+        new_val = color_picker_popup(self.scr, self.taskrc, self.theme(), name, value)
+        self.scr.clear()
+        if new_val is None:
+            return
+        dest, note = self.writable_theme()
+        if dest is None:
+            self.message = note
+            return
+        ok, msg = edit_theme_color(dest, name, new_val)
+        self.clear_caches()
+        self.message = note + msg
 
-# ── Main loop ──────────────────────────────────────────────────────────────────
+    def set_report(self, name):
+        self.report = name
+        if self.configure_mode:
+            self.for_report = name
+            self.active = self.get_active()
+        self.message = f"report: {name}"
 
-def run(stdscr, themes, themes_rc, taskrc, report, for_report=None):
-    configure_mode = for_report is not None
-    curses.curs_set(0)
-    init_colors()
-    stdscr.keypad(True)
+    def cycle_report(self, step):
+        names = self.reports + self.views
+        if not names:
+            return
+        i = names.index(self.report) if self.report in names else -1
+        self.set_report(names[(i + step) % len(names)])
 
-    if not themes:
-        stdscr.addstr(0, 0, "No .theme files found")
-        stdscr.getch()
-        return
+    def confirm_quit(self):
+        if not self.pending:
+            return True
+        names = ', '.join(Path(k).stem for k in self.pending)
+        h, w = self.scr.getmaxyx()
+        put(self.scr, h - 1, 0,
+            f"  unsaved precedence: {names}   w write all · d discard · any other key stays"[:w - 1].ljust(w - 1),
+            curses.color_pair(CP_GRABBED) | curses.A_BOLD)
+        self.scr.refresh()
+        key = self.scr.getch()
+        if key == ord('d'):
+            return True
+        if key == ord('w'):
+            here = self.cursor
+            for k in list(self.pending):
+                self.cursor = next(i for i, p in enumerate(self.themes) if str(p) == k)
+                self.write_precedence()
+            self.cursor = here
+            return not self.pending
+        return False
 
-    def _get_active():
-        if configure_mode:
-            return get_report_theme_path(themes_rc, for_report)
-        return get_active_theme(themes_rc, taskrc)
+    # ── main loop ──────────────────────────────────────────────────────────────
 
-    active_theme = _get_active()
-    cursor = next(
-        (i for i, p in enumerate(themes)
-         if active_theme and p.resolve() == active_theme.resolve()),
-        0,
-    )
-    scroll        = 0
-    message       = ''
-    preview_lines = []
-    last_theme    = None
-    last_prec_ovr = None    # tracks live-reorder override for preview cache
-    # legend panel
-    show_legend   = False
-    legend_focus  = False
-    legend_lines  = []
-    legend_scroll = 0
-    legend_cursor = 0
-    # precedence panel
-    show_prec     = False
-    prec_focus    = False
-    prec_items    = []      # working copy of rule.precedence.color tokens
-    prec_saved    = []      # saved copy for Esc-cancel
-    prec_cursor   = 0
-    prec_scroll   = 0
-    prec_grabbed  = False   # item at cursor is held for reordering
-    rule_prec     = ''
-
-    while True:
-        h, w    = stdscr.getmaxyx()
-        list_h  = h - 3      # 2 header rows + 1 status bar
-        _, _, _, preview_w, _, _ = _panel_layout(w, show_prec, show_legend)
-
-        if cursor < scroll:
-            scroll = cursor
-        elif cursor >= scroll + list_h:
-            scroll = cursor - list_h + 1
-
-        theme_path = themes[cursor]
-        prec_ovr   = ','.join(prec_items) if prec_grabbed else None
-
-        if theme_path != last_theme:
-            # theme changed — cancel any in-flight grab, reload everything
-            if prec_grabbed:
-                prec_items   = prec_saved[:]
-                prec_grabbed = False
-            rule_prec    = get_rule_precedence(taskrc, theme_path)
-            preview_lines = get_preview(taskrc, theme_path, report, preview_w)
-            if show_legend:
-                legend_lines  = get_color_legend(taskrc, theme_path, LEGEND_W)
-                legend_scroll = 0
-                legend_cursor = 0
-            if show_prec:
-                prec_items  = [x.strip() for x in rule_prec.split(',') if x.strip()]
-                prec_cursor = 0
-                prec_scroll = 0
-            last_theme    = theme_path
-            last_prec_ovr = None
-        elif prec_ovr != last_prec_ovr:
-            # same theme, but live reorder changed — refresh preview only
-            preview_lines = get_preview(taskrc, theme_path, report, preview_w, prec_ovr)
-            last_prec_ovr = prec_ovr
-
-        draw(stdscr, themes, cursor, scroll, active_theme, preview_lines, report, message,
-             configure_mode=configure_mode, for_report=for_report,
-             show_legend=show_legend, legend_lines=legend_lines,
-             legend_scroll=legend_scroll, legend_focus=legend_focus,
-             legend_cursor=legend_cursor, rule_prec=rule_prec,
-             show_prec=show_prec, prec_items=prec_items,
-             prec_cursor=prec_cursor, prec_focus=prec_focus,
-             prec_grabbed=prec_grabbed, prec_scroll=prec_scroll)
-        message = ''
-
-        key = stdscr.getch()
-
-        # ── Quit / cancel grab ─────────────────────────────────────────────────
-        if key == 27:   # Esc
-            if prec_grabbed:
-                prec_items   = prec_saved[:]
-                prec_grabbed = False
-                last_prec_ovr = None
-                _preview_cache.clear()
-                last_theme = None
-            else:
+    def run(self):
+        curses.curs_set(0)
+        self.scr.keypad(True)
+        while True:
+            self.apply_mode()
+            self.draw()
+            self.message = ''
+            key = self.scr.getch()
+            rows_before = self.crow
+            if self.handle(key) is False:
                 break
-        elif key in (ord('q'), ord('Q')):
-            break
+            if self.crow != rows_before and key not in KEY_SHIFT_UP | KEY_SHIFT_DOWN:
+                self.moved = False
 
-        # ── Panel toggles (auto-focus on open) ────────────────────────────────
-        elif key == ord('l'):
-            show_legend = not show_legend
-            if show_legend:
-                if not legend_lines:
-                    legend_lines  = get_color_legend(taskrc, theme_path, LEGEND_W)
-                    legend_scroll = 0
-                    legend_cursor = 0
-                legend_focus = True
-                prec_focus   = False
-            else:
-                legend_focus = False
+    def handle(self, key):
+        h, w = self.scr.getmaxyx()
+        L = self.layout(h, w, len(self.header_lines(w)))
+        if not L['colors']:
+            self.focus = 'themes'
+        colors = self.focus == 'colors'
+        page = max(1, L['body_h'] - 1)
 
-        elif key == ord('p'):
-            show_prec = not show_prec
-            if show_prec:
-                if not prec_items:
-                    prec_items  = [x.strip() for x in rule_prec.split(',') if x.strip()]
-                    prec_cursor = 0
-                    prec_scroll = 0
-                prec_focus   = True
-                legend_focus = False
-            else:
-                prec_focus   = False
-                prec_grabbed = False
+        if key in (ord('q'), ord('Q'), 27):
+            return not self.confirm_quit()
 
-        # ── Tab: cycle focus between open panels ──────────────────────────────
         elif key == ord('\t'):
-            if prec_focus and show_prec:
-                prec_focus = False
-                if show_legend:
-                    legend_focus  = True
-                    legend_cursor = 0
-            elif legend_focus and show_legend:
-                legend_focus = False
+            if L['colors']:
+                self.focus = 'colors' if self.focus == 'themes' else 'themes'
+        elif key == ord('l'):
+            self.show_colors = not self.show_colors
+            if not self.show_colors:
+                self.focus = 'themes'
+
+        elif key in KEY_SHIFT_UP | KEY_SHIFT_DOWN:
+            if not L['colors']:
+                self.message = "the colors panel is hidden (l, or a wider terminal)"
             else:
-                # focus first open panel
-                if show_prec:
-                    prec_focus   = True
-                    prec_cursor  = 0
-                elif show_legend:
-                    legend_focus  = True
-                    legend_cursor = 0
+                self.focus = 'colors'
+                self.move_group(-1 if key in KEY_SHIFT_UP else +1)
+        elif key == ord('x') and colors:
+            self.drop_group()
+        elif key == ord('u'):
+            if self.pending.pop(str(self.theme()), None) is not None:
+                self.message = "precedence back to the theme file's"
+        elif key == ord('w'):
+            self.write_precedence()
 
-        # ── Arrow keys: context-sensitive ─────────────────────────────────────
-        elif key == curses.KEY_UP:
-            if prec_focus and show_prec:
-                if prec_grabbed:
-                    abs_i = prec_scroll + prec_cursor
-                    if abs_i > 0:
-                        prec_items[abs_i], prec_items[abs_i - 1] = \
-                            prec_items[abs_i - 1], prec_items[abs_i]
-                        if prec_cursor > 0:
-                            prec_cursor -= 1
-                        else:
-                            prec_scroll -= 1
-                        last_prec_ovr = None   # trigger preview refresh
+        elif key in (curses.KEY_UP, curses.KEY_DOWN, curses.KEY_PPAGE, curses.KEY_NPAGE,
+                     ord('g'), ord('G'), curses.KEY_HOME, curses.KEY_END):
+            step = {curses.KEY_UP: -1, curses.KEY_DOWN: 1,
+                    curses.KEY_PPAGE: -page, curses.KEY_NPAGE: page}.get(key)
+            if colors:
+                rows = self.rows()
+                if step is None:
+                    self.crow = 0 if key in (ord('g'), curses.KEY_HOME) else len(rows) - 1
+                    self.crow = self._next_row(rows, self.crow - (1 if self.crow == 0 else -1),
+                                               1 if self.crow == 0 else -1)
                 else:
-                    if prec_cursor > 0:
-                        prec_cursor -= 1
-                    elif prec_scroll > 0:
-                        prec_scroll -= 1
-            elif legend_focus and show_legend:
-                if legend_cursor > 0:
-                    legend_cursor -= 1
-                elif legend_scroll > 0:
-                    legend_scroll -= 1
-            elif cursor > 0:
-                cursor -= 1
-
-        elif key == curses.KEY_DOWN:
-            if prec_focus and show_prec:
-                if prec_grabbed:
-                    abs_i = prec_scroll + prec_cursor
-                    if abs_i + 1 < len(prec_items):
-                        prec_items[abs_i], prec_items[abs_i + 1] = \
-                            prec_items[abs_i + 1], prec_items[abs_i]
-                        if prec_cursor < list_h - 1:
-                            prec_cursor += 1
-                        else:
-                            prec_scroll += 1
-                        last_prec_ovr = None   # trigger preview refresh
+                    for _ in range(abs(step)):
+                        self.crow = self._next_row(rows, self.crow, 1 if step > 0 else -1)
+            else:
+                if step is None:
+                    self.cursor = 0 if key in (ord('g'), curses.KEY_HOME) else len(self.themes) - 1
                 else:
-                    total    = len(prec_items)
-                    abs_pos  = prec_scroll + prec_cursor
-                    if abs_pos + 1 < total:
-                        if prec_cursor < list_h - 1:
-                            prec_cursor += 1
-                        else:
-                            prec_scroll += 1
-            elif legend_focus and show_legend:
-                total   = len(legend_lines)
-                abs_pos = legend_scroll + legend_cursor
-                if abs_pos + 1 < total:
-                    if legend_cursor < list_h - 1:
-                        legend_cursor += 1
-                    else:
-                        legend_scroll += 1
-            elif cursor < len(themes) - 1:
-                cursor += 1
-
-        # ── j/k always navigate the theme list ────────────────────────────────
+                    self.cursor = min(max(0, self.cursor + step), len(self.themes) - 1)
         elif key == ord('k'):
-            if cursor > 0:
-                cursor -= 1
-
+            self.cursor = max(0, self.cursor - 1)
         elif key == ord('j'):
-            if cursor < len(themes) - 1:
-                cursor += 1
+            self.cursor = min(len(self.themes) - 1, self.cursor + 1)
 
-        # ── g/G: jump to top/bottom of focused panel ──────────────────────────
-        elif key == ord('g'):
-            if prec_focus:
-                prec_scroll = 0
-                prec_cursor = 0
-            elif legend_focus:
-                legend_scroll = 0
-                legend_cursor = 0
-            else:
-                cursor = 0
-
-        elif key == ord('G'):
-            if prec_focus:
-                total       = len(prec_items)
-                prec_scroll = max(0, total - list_h)
-                prec_cursor = min(list_h - 1, total - 1 - prec_scroll)
-            elif legend_focus:
-                total         = len(legend_lines)
-                legend_scroll = max(0, total - list_h)
-                legend_cursor = min(list_h - 1, total - 1 - legend_scroll)
-            else:
-                cursor = len(themes) - 1
-
-        # ── Enter: grab/save (prec) or open picker (legend) ───────────────────
-        elif key in (10, 13) and prec_focus and show_prec:
-            if prec_grabbed:
-                # save new order to theme file
-                new_prec = ','.join(prec_items)
-                ok, msg  = edit_theme_color(theme_path, 'rule.precedence.color', new_prec)
-                message  = msg
-                prec_grabbed  = False
-                prec_saved    = []
-                if ok:
-                    _preview_cache.clear()
-                    _rule_prec_cache.clear()
-                    last_theme    = None
-                    last_prec_ovr = None
-            else:
-                # grab the item at cursor
-                if prec_items:
-                    prec_saved   = prec_items[:]
-                    prec_grabbed = True
-
-        elif key in (10, 13) and legend_focus and show_legend:
-            line_idx = legend_scroll + legend_cursor
-            if line_idx < len(legend_lines):
-                color_name, current_val = _parse_legend_line(legend_lines[line_idx])
-                if color_name:
-                    new_val = color_picker_popup(
-                        stdscr, taskrc, theme_path, color_name, current_val)
-                    stdscr.clear()   # force full repaint to clear popup artifacts
-                    if new_val is not None:
-                        ok, msg = edit_theme_color(theme_path, color_name, new_val)
-                        message = msg
-                        if ok:
-                            _preview_cache.clear()
-                            _rule_prec_cache.clear()
-                            _swatch_cache.clear()
-                            last_theme    = None
-                            last_prec_ovr = None
-                            legend_lines  = []
-                            legend_scroll = 0
-                            legend_cursor = 0
-                            prec_items    = []   # reload prec list too
-                            continue
-
+        elif key in (10, 13) and colors:
+            self.edit_color()
         elif key in (ord(' '), 10, 13):
-            if configure_mode:
-                set_report_theme(themes_rc, for_report, themes[cursor])
-                active_theme = themes[cursor]
-                _preview_cache.clear()
-                message = f"Set {for_report} theme: {themes[cursor].stem}"
+            path = self.theme()
+            if self.configure_mode:
+                set_report_theme(self.themes_rc, self.for_report, path)
+                self.message = f"report.{self.for_report}.theme={path.stem}"
             else:
-                apply_theme(themes_rc, themes[cursor], themes)
-                active_theme = themes[cursor]
-                _preview_cache.clear()
-                message = f"Applied: {themes[cursor].stem}"
+                apply_theme(self.themes_rc, path, self.themes)
+                self.message = f"applied {path.stem}"
+            self.active = path
+            _preview_cache.clear()
+
+        elif key == ord('c'):
+            if tw_clog_available():
+                self.clog = not self.clog
+                self.message = f"clog {'on' if self.clog else 'off'} in the preview"
+            else:
+                self.message = "clog isn't installed (tw -I clog)"
+        elif key == ord(':'):
+            cmd = _read_command(self.scr, h, w, ': report ')
+            if cmd in ('q', 'Q'):
+                return not self.confirm_quit()
+            elif cmd:
+                self.set_report(cmd)
+        elif key == ord(']'):
+            self.cycle_report(+1)
+        elif key == ord('['):
+            self.cycle_report(-1)
 
         elif key == ord('e'):
             editor = os.environ.get('VISUAL') or os.environ.get('EDITOR') or 'vi'
             curses.endwin()
-            subprocess.run([editor, str(themes[cursor])])
-            stdscr.refresh()
-            _preview_cache.clear()
-            active_theme  = _get_active()
-            last_theme    = None
-            last_prec_ovr = None
-            prec_items    = []
-            prec_grabbed  = False
-            message = f"Returned from {os.path.basename(editor)}"
-
+            subprocess.run([editor, str(self.theme())])
+            self.scr.refresh()
+            self.clear_caches()
+            self.active = self.get_active()
+            self.message = f"back from {os.path.basename(editor)}"
         elif key == ord('r'):
-            _preview_cache.clear()
-            _rule_prec_cache.clear()
-            active_theme  = _get_active()
-            last_theme    = None
-            last_prec_ovr = None
-            legend_lines  = []
-            prec_items    = []
-            prec_grabbed  = False
-            message = "Refreshed"
-
-        elif key == ord(':'):
-            cmd = _read_command(stdscr, h, w)
-            if cmd in ('q', 'Q'):
-                break
-            elif cmd:
-                report        = cmd
-                _preview_cache.clear()
-                last_theme    = None
-                last_prec_ovr = None
-                message       = f"Report: {report}"
-
+            self.clear_caches()
+            self.active = self.get_active()
+            self.reports, self.views = get_report_names()
+            self.message = "refreshed"
         elif key == curses.KEY_RESIZE:
-            _preview_cache.clear()
-            last_theme    = None
-            last_prec_ovr = None
+            self.scr.clear()
+        return True
+
+
+def run(stdscr, themes, themes_rc, taskrc, report, for_report=None):
+    if not themes:
+        stdscr.addstr(0, 0, "No .theme files found")
+        stdscr.getch()
+        return
+    App(stdscr, themes, themes_rc, taskrc, report, for_report).run()
 
 
 # ── Entry point ────────────────────────────────────────────────────────────────
@@ -1445,6 +1757,7 @@ def main():
             print(f"theme-select: '{for_report}' is not a recognized report name", file=sys.stderr)
             sys.exit(1)
 
+    locale.setlocale(locale.LC_ALL, '')
     try:
         curses.wrapper(run, themes, themes_rc, taskrc, preview_report, for_report)
     except KeyboardInterrupt:
