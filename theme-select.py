@@ -89,40 +89,26 @@ import re
 import curses
 import subprocess
 import tempfile
-import pty
-import select
-import fcntl
-import termios
-import struct
-import locale
 from pathlib import Path
 
-VERSION = "0.8.0"
+# >>> tw_tui.py >>>
+# tw_tui: the terminal UI the fleet's curses apps share (theme-select, urgency-tweaker).
+#
+# Kept in awesome-taskwarrior/lib/tw_tui.py and copied into each app between markers by
+# lib/tui-sync.py, so an app stays one file. Edit it there, never in an app.
 
-THEME_SEARCH_PATHS = [
-    Path.home() / '.task' / 'themes',
-    Path('/usr/share/taskwarrior'),
-    Path('/usr/local/share/taskwarrior'),
-]
-
-THEMES_RC = Path.home() / '.task' / 'config' / 'themes.rc'
-
-
-def rc_path(path):
-    """How an include line names path: ~/… under the home folder, so the rc travels between stations."""
-    path = Path(path).expanduser()
-    try:
-        return '~/' + str(path.relative_to(Path.home()))
-    except ValueError:
-        return str(path)
-
-LEFT_W   = 32   # theme-list panel width
-LEGEND_W = 44   # colors panel width, at most; it narrows to 32 before it hides
-NAME_W   = 20   # colors panel: name column (without the "color." prefix)
-MIN_PREVIEW_W = 36
-
-USER_THEMES = Path.home() / '.task' / 'themes'
-TW_CLOG     = Path.home() / '.task' / 'scripts' / 'tw-clog'
+import curses
+import fcntl
+import locale
+import os
+import pty
+import re
+import select
+import struct
+import subprocess
+import sys
+import termios
+from pathlib import Path
 
 # Static curses color pairs (re-initialised when the UI flips light/dark)
 CP_BASE      = 1    # panel text
@@ -147,8 +133,6 @@ _ansi_next  = [_ANSI_BASE]
 
 _ANSI_RE = re.compile(r'\x1b\[([0-9;]*)m')
 _OSC_RE  = re.compile(r'\x1b\].*?(?:\x1b\\|\x07)', re.DOTALL)   # title bars etc.
-
-_preview_cache = {}   # (str(theme_path), report, width, …) → [lines]
 
 
 # ── Colors: the UI follows the selected theme, light or dark ───────────────────
@@ -340,6 +324,291 @@ def addstr_ansi(win, y, x, text, max_w):
         except curses.error:
             pass
         col += len(chunk)
+
+
+# ── Running task in a pty ──────────────────────────────────────────────────────
+
+def _run_in_pty(cmd, env, cols, rows):
+    """Run cmd in a pseudo-tty sized (cols × rows), return decoded output."""
+    master_fd, slave_fd = pty.openpty()
+    winsize = struct.pack('HHHH', rows, cols, 0, 0)
+    fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, winsize)
+
+    proc = subprocess.Popen(
+        cmd, env=env,
+        stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
+        close_fds=True,
+    )
+    os.close(slave_fd)
+
+    buf = b''
+    while True:
+        try:
+            r, _, _ = select.select([master_fd], [], [], 0.2)
+            if r:
+                buf += os.read(master_fd, 4096)
+            elif proc.poll() is not None:
+                # Drain any remaining bytes
+                try:
+                    while True:
+                        r2, _, _ = select.select([master_fd], [], [], 0.05)
+                        if r2:
+                            buf += os.read(master_fd, 4096)
+                        else:
+                            break
+                except OSError:
+                    pass
+                break
+        except OSError:
+            break
+
+    try:
+        os.close(master_fd)
+    except OSError:
+        pass
+    proc.wait()
+    return buf.decode('utf-8', errors='replace')
+
+
+def _clean_pty(text):
+    """Strip OSC sequences (title bars) and carriage returns left by pty."""
+    text = _OSC_RE.sub('', text)
+    return text.replace('\r\n', '\n').replace('\r', '')
+
+
+# ── Small drawing helpers ──────────────────────────────────────────────────────
+
+def put(win, y, x, text, attr=None, max_w=None):
+    """addstr that never raises, clipped to max_w; default attr = panel text."""
+    if attr is None:
+        attr = curses.color_pair(CP_BASE)
+    if max_w is not None:
+        text = text[:max(0, max_w)]
+    if not text:
+        return
+    try:
+        win.addstr(y, x, text, attr)
+    except curses.error:
+        pass
+
+
+def put_segments(win, y, x, segments, max_w):
+    """Write [(text, attr)] left to right, clipped to max_w columns."""
+    col = x
+    for text, attr in segments:
+        room = x + max_w - col
+        if room <= 0:
+            break
+        put(win, y, col, text, attr, room)
+        col += min(len(text), room)
+    return col
+
+
+def wrap_segments(segments, width, indent=0):
+    """Lay [(text, attr)] out over lines of width, breaking only between segments;
+    continuation lines start indent columns in."""
+    lines, cur, used = [], [], 0
+    for text, attr in segments:
+        if used + len(text) > width and cur:
+            lines.append(cur)
+            cur, used = [(' ' * indent, attr)], indent
+            text = text.lstrip()
+        cur.append((text, attr))
+        used += len(text)
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+# ── Line editor (readline keys) ────────────────────────────────────────────────
+
+def line_edit(scr, y, prompt, initial='', complete=None, seps=' ', on_idle=None, idle_ms=350):
+    """Edit one line at row y; return the text, or None on Esc.
+
+    Keys as in readline: ←→ Ctrl-B/F, Home/End Ctrl-A/E, Backspace, Del Ctrl-D, Ctrl-K (kill to
+    end), Ctrl-U (kill to start), Ctrl-W (kill word), Ctrl-Y (yank). Tab completes the word at the
+    cursor (words end at any of seps) from complete(prefix) -> [candidates]; Tab again cycles.
+    on_idle(text) runs when typing pauses for idle_ms and the text has changed, e.g. to redraw
+    a preview; the line is drawn again on top afterwards.
+    """
+    buf, pos, kill = initial, len(initial), ''
+    cycle = None             # (start, matches, index) while Tab is cycling
+    last_idle = initial
+    curses.curs_set(1)
+    if on_idle:
+        scr.timeout(idle_ms)
+    try:
+        while True:
+            h, w = scr.getmaxyx()
+            avail = max(1, w - 1 - len(prompt))
+            off = max(0, pos - avail + 1)
+            text = prompt + buf[off:off + avail]
+            put(scr, y, 0, text.ljust(w - 1), curses.color_pair(CP_STATUS) | curses.A_BOLD, w - 1)
+            if cycle and len(cycle[1]) > 1:
+                opts = '  '.join(('[' + m + ']') if i == cycle[2] else m
+                                 for i, m in enumerate(cycle[1]))
+                put(scr, y - 1, 0, (' ' + opts).ljust(w - 1), curses.color_pair(CP_HEADER), w - 1)
+            try:
+                scr.move(y, len(prompt) + pos - off)
+            except curses.error:
+                pass
+            scr.refresh()
+
+            key = scr.getch()
+            if key == -1:                                   # typing paused
+                if on_idle and buf != last_idle:
+                    last_idle = buf
+                    on_idle(buf)
+                continue
+            if key != 9:
+                cycle = None
+            if key == 27:
+                return None
+            elif key in (10, 13):
+                return buf
+            elif key in (curses.KEY_LEFT, 2):
+                pos = max(0, pos - 1)
+            elif key in (curses.KEY_RIGHT, 6):
+                pos = min(len(buf), pos + 1)
+            elif key in (curses.KEY_HOME, 1):
+                pos = 0
+            elif key in (curses.KEY_END, 5):
+                pos = len(buf)
+            elif key in (curses.KEY_BACKSPACE, 127, 8):
+                if pos:
+                    buf, pos = buf[:pos - 1] + buf[pos:], pos - 1
+            elif key in (curses.KEY_DC, 4):
+                buf = buf[:pos] + buf[pos + 1:]
+            elif key == 11:                                 # Ctrl-K
+                kill, buf = buf[pos:], buf[:pos]
+            elif key == 21:                                 # Ctrl-U
+                kill, buf, pos = buf[:pos], buf[pos:], 0
+            elif key == 23:                                 # Ctrl-W
+                start = pos
+                while start and buf[start - 1] in seps:
+                    start -= 1
+                while start and buf[start - 1] not in seps:
+                    start -= 1
+                kill, buf, pos = buf[start:pos], buf[:start] + buf[pos:], start
+            elif key == 25:                                 # Ctrl-Y
+                buf, pos = buf[:pos] + kill + buf[pos:], pos + len(kill)
+            elif key == 9 and complete:                     # Tab
+                if cycle:
+                    start, matches, i = cycle
+                    i = (i + 1) % len(matches)
+                    cycle = (start, matches, i)
+                    end = pos
+                    buf = buf[:start] + matches[i] + buf[end:]
+                    pos = start + len(matches[i])
+                    continue
+                start = pos
+                while start and buf[start - 1] not in seps:
+                    start -= 1
+                prefix = buf[start:pos]
+                matches = complete(prefix)
+                if not matches:
+                    curses.beep()
+                    continue
+                common = os.path.commonprefix(matches)
+                if len(matches) == 1 or len(common) > len(prefix):
+                    buf, pos = buf[:start] + common + buf[pos:], start + len(common)
+                    if len(matches) > 1:
+                        cycle = (start, matches, -1)
+                else:
+                    cycle = (start, matches, 0)
+                    buf, pos = buf[:start] + matches[0] + buf[pos:], start + len(matches[0])
+            elif 32 <= key < 127:
+                buf, pos = buf[:pos] + chr(key) + buf[pos:], pos + 1
+    finally:
+        curses.curs_set(0)
+        scr.timeout(-1)
+
+
+# ── Frame: header band, panel titles, status bar ───────────────────────────────
+
+def draw_header(scr, lines):
+    """The header band: one [(text, attr)] list per row, from row 0."""
+    w = scr.getmaxyx()[1]
+    for y, segs in enumerate(lines):
+        put(scr, y, 0, ' ' * w, curses.color_pair(CP_HEADER))
+        put_segments(scr, y, 0, segs, w - 1)
+
+
+def draw_frame(scr, top, panels):
+    """The title row at top and the lines between panels, down to the status bar.
+    panels: [(x, title, focused)], left to right."""
+    h, w = scr.getmaxyx()
+    line = curses.color_pair(CP_LINE)
+    put(scr, top, 0, '─' * (w - 1), line)
+    for x, _, _ in panels[1:]:
+        put(scr, top, x - 1, '┬', line)
+        for y in range(top + 1, h - 1):
+            put(scr, y, x - 1, '│', line)
+    for x, title, focused in panels:
+        attr = curses.color_pair(CP_TITLE_ON if focused else CP_TITLE) | curses.A_BOLD
+        put(scr, top, x + 1, f' {title} ', attr)
+
+
+def draw_status(scr, text, attr=None):
+    h, w = scr.getmaxyx()
+    put(scr, h - 1, 0, text[:w - 1].ljust(w - 1),
+        curses.color_pair(CP_STATUS) if attr is None else attr)
+
+
+def ask_key(scr, text):
+    """Show text on the status row, highlighted, and return the key pressed."""
+    draw_status(scr, text, curses.color_pair(CP_GRABBED) | curses.A_BOLD)
+    scr.refresh()
+    return scr.getch()
+
+
+def scroll_to(cursor, scroll, height):
+    """The scroll offset that keeps cursor within height rows."""
+    if cursor < scroll:
+        return cursor
+    if cursor >= scroll + height:
+        return cursor - height + 1
+    return scroll
+
+
+def run_curses(func, *args):
+    """curses.wrapper with the locale set, Esc acting at once, and a quiet Ctrl-C."""
+    locale.setlocale(locale.LC_ALL, '')
+    os.environ.setdefault('ESCDELAY', '25')     # not after curses' 1 s wait
+    try:
+        curses.wrapper(func, *args)
+    except KeyboardInterrupt:
+        pass
+# <<< tw_tui.py <<<
+
+VERSION = "0.8.0"
+
+THEME_SEARCH_PATHS = [
+    Path.home() / '.task' / 'themes',
+    Path('/usr/share/taskwarrior'),
+    Path('/usr/local/share/taskwarrior'),
+]
+
+THEMES_RC = Path.home() / '.task' / 'config' / 'themes.rc'
+
+
+def rc_path(path):
+    """How an include line names path: ~/… under the home folder, so the rc travels between stations."""
+    path = Path(path).expanduser()
+    try:
+        return '~/' + str(path.relative_to(Path.home()))
+    except ValueError:
+        return str(path)
+
+LEFT_W   = 32   # theme-list panel width
+LEGEND_W = 44   # colors panel width, at most; it narrows to 32 before it hides
+NAME_W   = 20   # colors panel: name column (without the "color." prefix)
+MIN_PREVIEW_W = 36
+
+USER_THEMES = Path.home() / '.task' / 'themes'
+TW_CLOG     = Path.home() / '.task' / 'scripts' / 'tw-clog'
+
+_preview_cache = {}   # (str(theme_path), report, width, …) → [lines]
 
 
 # ── Theme discovery ────────────────────────────────────────────────────────────
@@ -539,54 +808,6 @@ def _make_preview_rc(taskrc, theme_path):
     tmp.write(''.join(new_lines))
     tmp.close()
     return tmp.name
-
-
-def _run_in_pty(cmd, env, cols, rows):
-    """Run cmd in a pseudo-tty sized (cols × rows), return decoded output."""
-    master_fd, slave_fd = pty.openpty()
-    winsize = struct.pack('HHHH', rows, cols, 0, 0)
-    fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, winsize)
-
-    proc = subprocess.Popen(
-        cmd, env=env,
-        stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
-        close_fds=True,
-    )
-    os.close(slave_fd)
-
-    buf = b''
-    while True:
-        try:
-            r, _, _ = select.select([master_fd], [], [], 0.2)
-            if r:
-                buf += os.read(master_fd, 4096)
-            elif proc.poll() is not None:
-                # Drain any remaining bytes
-                try:
-                    while True:
-                        r2, _, _ = select.select([master_fd], [], [], 0.05)
-                        if r2:
-                            buf += os.read(master_fd, 4096)
-                        else:
-                            break
-                except OSError:
-                    pass
-                break
-        except OSError:
-            break
-
-    try:
-        os.close(master_fd)
-    except OSError:
-        pass
-    proc.wait()
-    return buf.decode('utf-8', errors='replace')
-
-
-def _clean_pty(text):
-    """Strip OSC sequences (title bars) and carriage returns left by pty."""
-    text = _OSC_RE.sub('', text)
-    return text.replace('\r\n', '\n').replace('\r', '')
 
 
 def get_preview(taskrc, theme_path, report, cols, rows=40, prec_override=None,
@@ -1079,154 +1300,6 @@ def get_report_names():
     return sorted(reports), views, reports | commands | aliases
 
 
-# ── Small drawing helpers ──────────────────────────────────────────────────────
-
-def put(win, y, x, text, attr=None, max_w=None):
-    """addstr that never raises, clipped to max_w; default attr = panel text."""
-    if attr is None:
-        attr = curses.color_pair(CP_BASE)
-    if max_w is not None:
-        text = text[:max(0, max_w)]
-    if not text:
-        return
-    try:
-        win.addstr(y, x, text, attr)
-    except curses.error:
-        pass
-
-
-def put_segments(win, y, x, segments, max_w):
-    """Write [(text, attr)] left to right, clipped to max_w columns."""
-    col = x
-    for text, attr in segments:
-        room = x + max_w - col
-        if room <= 0:
-            break
-        put(win, y, col, text, attr, room)
-        col += min(len(text), room)
-    return col
-
-
-def wrap_segments(segments, width, indent=0):
-    """Lay [(text, attr)] out over lines of width, breaking only between segments;
-    continuation lines start indent columns in."""
-    lines, cur, used = [], [], 0
-    for text, attr in segments:
-        if used + len(text) > width and cur:
-            lines.append(cur)
-            cur, used = [(' ' * indent, attr)], indent
-            text = text.lstrip()
-        cur.append((text, attr))
-        used += len(text)
-    if cur:
-        lines.append(cur)
-    return lines
-
-
-# ── Line editor (readline keys) ────────────────────────────────────────────────
-
-def line_edit(scr, y, prompt, initial='', complete=None, seps=' ', on_idle=None, idle_ms=350):
-    """Edit one line at row y; return the text, or None on Esc.
-
-    Keys as in readline: ←→ Ctrl-B/F, Home/End Ctrl-A/E, Backspace, Del Ctrl-D, Ctrl-K (kill to
-    end), Ctrl-U (kill to start), Ctrl-W (kill word), Ctrl-Y (yank). Tab completes the word at the
-    cursor (words end at any of seps) from complete(prefix) -> [candidates]; Tab again cycles.
-    on_idle(text) runs when typing pauses for idle_ms and the text has changed, e.g. to redraw
-    a preview; the line is drawn again on top afterwards.
-    """
-    buf, pos, kill = initial, len(initial), ''
-    cycle = None             # (start, matches, index) while Tab is cycling
-    last_idle = initial
-    curses.curs_set(1)
-    if on_idle:
-        scr.timeout(idle_ms)
-    try:
-        while True:
-            h, w = scr.getmaxyx()
-            avail = max(1, w - 1 - len(prompt))
-            off = max(0, pos - avail + 1)
-            text = prompt + buf[off:off + avail]
-            put(scr, y, 0, text.ljust(w - 1), curses.color_pair(CP_STATUS) | curses.A_BOLD, w - 1)
-            if cycle and len(cycle[1]) > 1:
-                opts = '  '.join(('[' + m + ']') if i == cycle[2] else m
-                                 for i, m in enumerate(cycle[1]))
-                put(scr, y - 1, 0, (' ' + opts).ljust(w - 1), curses.color_pair(CP_HEADER), w - 1)
-            try:
-                scr.move(y, len(prompt) + pos - off)
-            except curses.error:
-                pass
-            scr.refresh()
-
-            key = scr.getch()
-            if key == -1:                                   # typing paused
-                if on_idle and buf != last_idle:
-                    last_idle = buf
-                    on_idle(buf)
-                continue
-            if key != 9:
-                cycle = None
-            if key == 27:
-                return None
-            elif key in (10, 13):
-                return buf
-            elif key in (curses.KEY_LEFT, 2):
-                pos = max(0, pos - 1)
-            elif key in (curses.KEY_RIGHT, 6):
-                pos = min(len(buf), pos + 1)
-            elif key in (curses.KEY_HOME, 1):
-                pos = 0
-            elif key in (curses.KEY_END, 5):
-                pos = len(buf)
-            elif key in (curses.KEY_BACKSPACE, 127, 8):
-                if pos:
-                    buf, pos = buf[:pos - 1] + buf[pos:], pos - 1
-            elif key in (curses.KEY_DC, 4):
-                buf = buf[:pos] + buf[pos + 1:]
-            elif key == 11:                                 # Ctrl-K
-                kill, buf = buf[pos:], buf[:pos]
-            elif key == 21:                                 # Ctrl-U
-                kill, buf, pos = buf[:pos], buf[pos:], 0
-            elif key == 23:                                 # Ctrl-W
-                start = pos
-                while start and buf[start - 1] in seps:
-                    start -= 1
-                while start and buf[start - 1] not in seps:
-                    start -= 1
-                kill, buf, pos = buf[start:pos], buf[:start] + buf[pos:], start
-            elif key == 25:                                 # Ctrl-Y
-                buf, pos = buf[:pos] + kill + buf[pos:], pos + len(kill)
-            elif key == 9 and complete:                     # Tab
-                if cycle:
-                    start, matches, i = cycle
-                    i = (i + 1) % len(matches)
-                    cycle = (start, matches, i)
-                    end = pos
-                    buf = buf[:start] + matches[i] + buf[end:]
-                    pos = start + len(matches[i])
-                    continue
-                start = pos
-                while start and buf[start - 1] not in seps:
-                    start -= 1
-                prefix = buf[start:pos]
-                matches = complete(prefix)
-                if not matches:
-                    curses.beep()
-                    continue
-                common = os.path.commonprefix(matches)
-                if len(matches) == 1 or len(common) > len(prefix):
-                    buf, pos = buf[:start] + common + buf[pos:], start + len(common)
-                    if len(matches) > 1:
-                        cycle = (start, matches, -1)
-                else:
-                    cycle = (start, matches, 0)
-                    buf, pos = buf[:start] + matches[0] + buf[pos:], start + len(matches[0])
-            elif 32 <= key < 127:
-                buf, pos = buf[:pos] + chr(key) + buf[pos:], pos + 1
-    finally:
-        curses.curs_set(0)
-        scr.timeout(-1)
-
-
 # ── The app ────────────────────────────────────────────────────────────────────
 
 KEY_SHIFT_UP   = {curses.KEY_SR, ord('K')}
@@ -1413,32 +1486,17 @@ class App:
         hdr = self.header_lines(w)
         L = self.layout(h, w, len(hdr))
 
-        # header band
-        for y, segs in enumerate(hdr):
-            put(scr, y, 0, ' ' * w, curses.color_pair(CP_HEADER))
-            put_segments(scr, y, 0, segs, w - 1)
+        draw_header(scr, hdr)
 
         # panel title row: ─ Themes ─┬─ Preview ─┬─ Colors ─
-        line = curses.color_pair(CP_LINE)
-        top = L['top']
-        divs = [LEFT_W] + ([L['col_x'] - 1] if L['colors'] else [])
-        put(scr, top, 0, '─' * (w - 1), line)
-        for x in divs:
-            put(scr, top, x, '┬', line)
-            for y in range(L['body_y'], h - 1):
-                put(scr, y, x, '│', line)
-
-        def title(x, text, focused):
-            attr = curses.color_pair(CP_TITLE_ON if focused else CP_TITLE) | curses.A_BOLD
-            put(scr, top, x + 1, f' {text} ', attr)
-
-        title(0, 'Themes', self.focus == 'themes')
         clog = ' · clog' if self.clog and tw_clog_available() else ''
         hidden = '' if L['colors'] or not self.show_colors else \
             f' · colors need {LEFT_W + 2 + 32 + MIN_PREVIEW_W} columns'
-        title(L['prev_x'], f'Preview · {self.report}{clog}{hidden}', False)
+        panels = [(0, 'Themes', self.focus == 'themes'),
+                  (L['prev_x'], f'Preview · {self.report}{clog}{hidden}', False)]
         if L['colors']:
-            title(L['col_x'], 'Colors by precedence', self.focus == 'colors')
+            panels.append((L['col_x'], 'Colors by precedence', self.focus == 'colors'))
+        draw_frame(scr, L['top'], panels)
 
         self.draw_themes(L)
         self.draw_preview(L)
@@ -1449,10 +1507,7 @@ class App:
 
     def draw_themes(self, L):
         body_y, body_h = L['body_y'], L['body_h']
-        if self.cursor < self.scroll:
-            self.scroll = self.cursor
-        elif self.cursor >= self.scroll + body_h:
-            self.scroll = self.cursor - body_h + 1
+        self.scroll = scroll_to(self.cursor, self.scroll, body_h)
         shown, _ = self.report_theme()
         users = {}                                  # theme stem → reports bound to it
         for rep, stem in self.bound.items():
@@ -1561,7 +1616,7 @@ class App:
         else:
             bar = (f'  ↑↓ jk themes  Enter default theme  b/B bind/unbind {self.report}  '
                    f': [ ] report  p precedence  Tab colors  l c e E r  q quit')
-        put(self.scr, h - 1, 0, bar[:w - 1].ljust(w - 1), curses.color_pair(CP_STATUS))
+        draw_status(self.scr, bar)
 
     # ── colors panel navigation and precedence moves ───────────────────────────
 
@@ -1790,12 +1845,8 @@ class App:
         if not self.pending:
             return True
         names = ', '.join(Path(k).stem for k in self.pending)
-        h, w = self.scr.getmaxyx()
-        put(self.scr, h - 1, 0,
-            f"  unsaved precedence: {names}   w write all · d discard · any other key stays"[:w - 1].ljust(w - 1),
-            curses.color_pair(CP_GRABBED) | curses.A_BOLD)
-        self.scr.refresh()
-        key = self.scr.getch()
+        key = ask_key(self.scr, f"  unsaved precedence: {names}   "
+                                "w write all · d discard · any other key stays")
         if key == ord('d'):
             return True
         if key == ord('w'):
@@ -2032,12 +2083,7 @@ def main():
             print(f"theme-select: '{report}' is not a report or command task knows", file=sys.stderr)
             sys.exit(1)
 
-    locale.setlocale(locale.LC_ALL, '')
-    os.environ.setdefault('ESCDELAY', '25')     # Esc acts at once, not after curses' 1 s wait
-    try:
-        curses.wrapper(run, themes, themes_rc, taskrc, preview_report)
-    except KeyboardInterrupt:
-        pass
+    run_curses(run, themes, themes_rc, taskrc, preview_report)
 
 
 if __name__ == '__main__':
