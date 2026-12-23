@@ -3,6 +3,9 @@
 
 # theme-select
 
+> **Retired (December 2026).** [tw-tweak](https://github.com/linuxcaffe/tw-tweak) replaces it: this app is its
+> Themes tab. Install with `tw -I tw-tweak`, which keeps your settings. No more updates here.
+
 Three things in one: a live-preview theme browser, an interactive color editor,
 and an automatic per-report theme switcher that requires no manual intervention
 once configured.
